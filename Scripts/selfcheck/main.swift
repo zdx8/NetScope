@@ -526,15 +526,32 @@ do {
         expect(first.total > 0, "真实节拍可读", detail: "total=\(first.total)")
         expect(first.busy <= first.total, "忙时节拍不超过总量")
 
-        Thread.sleep(forTimeInterval: 0.3)
-        if let second = SystemLoadProbe.cpuTicks() {
-            expect(second.total > first.total, "节拍随时间单调增长",
-                   detail: "\(first.total) → \(second.total)")
+        // 节拍必须单调增长才算有效样本。系统 CPU tick 的刷新不是连续的：
+        // 机器刚扛完一轮编译负载时，0.3s 内可能读回完全相同的 total
+        // （实测踩到过一次 668841780 → 668841780），这不是探针的缺陷。
+        // 因此允许重采样最多 3 次，取第一组真正增长的节拍来断言。
+        var pair: (SystemLoadProbe.CPUTicks, SystemLoadProbe.CPUTicks)?
+        var lastDetail = "未能取到第二次采样"
+        for attempt in 1...3 {
+            Thread.sleep(forTimeInterval: 0.3)
+            guard let second = SystemLoadProbe.cpuTicks() else {
+                lastDetail = "第二次节拍采样不可用"
+                continue
+            }
+            lastDetail = "\(first.total) → \(second.total)"
+            if second.total > first.total {
+                pair = (first, second)
+                break
+            }
+        }
+        if let (first, second) = pair {
+            expect(true, "节拍随时间单调增长", detail: lastDetail)
             let real = SystemLoadProbe.cpuPercent(previous: first, current: second)
             expect(real.map { $0 >= 0 && $0 <= 100 } ?? false,
                    "真实 CPU 占用率落在 0–100", detail: String(describing: real))
         } else {
-            expect(false, "第二次节拍采样可用")
+            expect(false, "节拍随时间单调增长", detail: lastDetail)
+            expect(false, "真实 CPU 占用率落在 0–100", detail: "节拍未增长，无法计算")
         }
     } else {
         expect(false, "首次节拍采样可用")

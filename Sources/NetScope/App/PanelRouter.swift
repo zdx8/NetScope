@@ -3,17 +3,19 @@ import SwiftUI
 
 /// 面板的「当前页」「当前排序」与「流量统计档位」。
 ///
-/// 菜单栏三段现在只对应**两个**详情（清理释放 / 系统功能），但点 CPU 段和点内存段
+/// 菜单栏三段现在只对应**两个**详情（系统 / 网络），但点 CPU 段和点内存段
 /// 想要的默认排序不同。把这份状态抽出来，控制器只负责改它，
 /// 视图跟着切换，省掉「为每个入口各建一套 View」的重复。
 @MainActor
 final class PanelRouter: ObservableObject {
     enum Tab: Hashable {
-        case cleanup
-        case system
+        /// 系统页：CPU / 内存 / 磁盘等本机负载（菜单栏 CPU 段、内存段）
+        case resources
+        /// 网络页：流量统计与应用排行（菜单栏网络段）
+        case network
     }
 
-    @Published var tab: Tab = .cleanup
+    @Published var tab: Tab = .resources
     @Published var sort: ProcessMetric = .cpu
 
     /// 流量统计的四档定义在 `Core/TrafficRange.swift`（自检要离线断言它的映射）
@@ -23,13 +25,13 @@ final class PanelRouter: ObservableObject {
     func route(to slot: MenuBarSlot) {
         switch slot {
         case .cpu:
-            tab = .cleanup
+            tab = .resources
             sort = .cpu
         case .memory:
-            tab = .cleanup
+            tab = .resources
             sort = .memory
         case .network:
-            tab = .system
+            tab = .network
         }
     }
 }

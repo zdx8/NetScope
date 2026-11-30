@@ -23,11 +23,11 @@ struct DashboardView: View {
                 SettingsView(settings: settings)
             } else {
                 switch router.tab {
-                case .cleanup:
+                case .resources:
                     ResourcesTab(monitor: engine.systemLoad,
                                  sort: $router.sort,
                                  onClose: { row in engine.systemLoad.close(row) })
-                case .system:
+                case .network:
                     NetworkTab(engine: engine, settings: settings, router: router)
                 }
             }
@@ -56,8 +56,8 @@ struct DashboardView: View {
     private var monitorHeader: some View {
         Group {
             AxTabBar(options: [
-                .init(value: PanelRouter.Tab.system, title: "网络"),
-                .init(value: PanelRouter.Tab.cleanup, title: "系统")
+                .init(value: PanelRouter.Tab.network, title: "网络"),
+                .init(value: PanelRouter.Tab.resources, title: "系统")
             ], selection: $router.tab)
 
             Spacer(minLength: Ax.s2)
@@ -144,8 +144,11 @@ struct DashboardView: View {
                 Button {
                     engine.togglePause()
                 } label: {
-                    Label(engine.isPausedNow ? "继续" : "暂停",
-                          systemImage: engine.isPausedNow ? "play.fill" : "pause.fill")
+                    // 判据用 status 而不是 isPausedNow：demo 模式为了挡住真实数据
+                    // 会置 isPaused（采样已停但状态是「监控中」），
+                    // 用 isPausedNow 会把按钮错显成「继续」。
+                    Label(engine.status == .paused ? "继续" : "暂停",
+                          systemImage: engine.status == .paused ? "play.fill" : "pause.fill")
                 }
                 .buttonStyle(AxGhostButtonStyle(compact: true))
 

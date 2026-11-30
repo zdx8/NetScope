@@ -34,7 +34,7 @@
   <!-- ============ Hero ============ -->
   <section class="hero">
     <div class="wrap hero-inner">
-      <p class="pill"><span class="dot"></span>v1.3.1 · Apple 芯片 · macOS 14+</p>
+      <p class="pill"><span class="dot"></span>v1.3.3 · Apple 芯片 · macOS 14+</p>
       <h1>点开就知道，<br>刚才到底是谁在跑流量。</h1>
       <p class="lede">
         菜单栏常驻三段数值——网络速率、CPU、内存，点哪段弹哪段详情。
@@ -43,7 +43,7 @@
       </p>
       <div class="cta">
         <a class="btn primary" href="https://github.com/zdx8/NetScope/releases/latest/download/NetScope-macOS-arm64.dmg">
-          下载 v1.3.1
+          下载 v1.3.3
         </a>
         <a class="btn" href="https://github.com/zdx8/NetScope">查看源码</a>
       </div>
@@ -166,8 +166,8 @@
             </svg>
           </div>
           <h3>双页签，各管一摊</h3>
-          <p>「清理释放」看 CPU / 内存占用大户，悬停进程行一键关闭；
-             「系统功能」看磁盘占用、本机速率与四档流量统计，一个面板不打转。</p>
+          <p>「系统」看 CPU / 内存 / 磁盘占用大户，悬停进程行一键关闭；
+             「网络」看本机速率与四档流量统计，一个面板不打转。设置独立成页，不占监控空间。</p>
         </article>
 
         <article class="card">
@@ -180,7 +180,7 @@
           </div>
           <h3>按应用聚合，口径干净</h3>
           <p>Chrome 的 Helper 归并成一条 <code>Google Chrome</code>（沿 <code>proc_pidpath</code> 找最外层 .app）；
-             开 TUN 型 VPN 时总量只认物理网卡去重，隧道内应用列表带盾牌标注。</p>
+             开 TUN 型 VPN 时总量只认物理网卡去重，转发型代理不再霸榜——流量回到真实应用身上。</p>
         </article>
 
       </div>
@@ -196,12 +196,12 @@
 
         <div class="shot-pair">
           <figure class="shot">
-            <img src="panel-cpu.png" alt="NetScope 清理释放页：CPU 与内存指标卡，程序按 CPU 排序">
-            <figcaption>清理释放 · 按 CPU：双指标卡并排，程序列表按占用排序，悬停行尾可一键关闭</figcaption>
+            <img src="panel-system-light.png" alt="NetScope 系统页：CPU、内存、磁盘三格指标与程序列表">
+            <figcaption>系统页：CPU / 内存 / 磁盘三格指标卡，下方程序列表按占用排序，悬停行尾可一键关闭</figcaption>
           </figure>
           <figure class="shot">
-            <img src="panel-memory.png" alt="NetScope 清理释放页：按内存排序">
-            <figcaption>清理释放 · 按内存：切一档排序，谁在吃内存一目了然</figcaption>
+            <img src="panel-dark.png" alt="NetScope 网络页：实时流量统计与应用排行">
+            <figcaption>网络页：实时 / 日 / 周 / 月四档流量统计，曲线与应用排行随档位联动</figcaption>
           </figure>
         </div>
 
@@ -211,15 +211,10 @@
             <figcaption>浅色主题：面板可「跟随系统」，也可在设置里固定浅色或深色</figcaption>
           </figure>
           <figure class="shot">
-            <img src="panel-dark.png" alt="NetScope 深色主题">
-            <figcaption>深色主题：两套主题都按对比度校准，菜单栏徽标跟随系统菜单栏深浅</figcaption>
+            <img src="panel-settings.png" alt="NetScope 设置页">
+            <figcaption>设置独立成页：外观主题、刷新间隔、显示条数、列表口径、告警阈值、开机启动</figcaption>
           </figure>
         </div>
-
-        <figure class="shot wide">
-          <img src="panel-settings.png" alt="NetScope 设置页">
-          <figcaption>设置：外观主题、刷新间隔、显示条数、列表口径、告警阈值、开机启动</figcaption>
-        </figure>
 
       </div>
     </div>
@@ -294,7 +289,7 @@
           <pre><code>git clone https://github.com/zdx8/NetScope.git
 cd NetScope
 bash Scripts/build_app.sh</code></pre>
-          <p class="note">首次构建约 24 秒，增量 6–7 秒。产物在 <code>dist/NetScope.app</code>；另附 214 项自检与受控负载校准脚本。</p>
+          <p class="note">首次构建约 24 秒，增量 6–7 秒。产物在 <code>dist/NetScope.app</code>；另附 225 项自检与受控负载校准脚本。</p>
         </div>
       </div>
     </div>
@@ -308,7 +303,7 @@ bash Scripts/build_app.sh</code></pre>
       <ul class="limits">
         <li><strong>只统计 TCP / UDP socket。</strong>ICMP、部分 RAW socket 不计入，与「活动监视器」的数字不完全一致。</li>
         <li><strong>loopback 被排除。</strong><code>127.0.0.1</code> 上的通信不显示。</li>
-        <li><strong>走 TUN 型 VPN 时，各应用之和会大于总量。</strong>VPN 客户端显示的是物理链路上的加密字节，与隧道内应用的明文互为副本——总量本身准确，但不能把各行相加。</li>
+        <li><strong>走 TUN 型 VPN 时，各应用之和与总量仍不严格相等。</strong>转发型代理（FlClash 等）的转发总和已从应用榜剔除，流量归到真实应用身上；但回环上的本机 IPC 计入应用侧，加密开销只出现在总量侧。</li>
         <li><strong>只跑 IPv6 的隧道识别不到。</strong>判据是 <code>utun*</code> 上有 IPv4 地址（macOS 会给每个 utun 都发 <code>fe80::</code>，用 IPv4 才能干净区分）。</li>
         <li><strong>面板打开时菜单栏状态项会有系统高亮底。</strong>这是 NSPopover 锚定绘制的高亮层，按钮状态管不了。</li>
         <li><strong>CPU 温度与风扇转速显示不了。</strong>读 AppleSMC 需要特权助手，实测无特权时所有键都返回「不可读」——面板不放拿不到的数值，顶部留给磁盘占用与本机速率。</li>
@@ -321,7 +316,7 @@ bash Scripts/build_app.sh</code></pre>
 <footer class="footer">
   <div class="wrap footer-inner">
     <div>
-      <p class="fname">NetScope <span class="tag">v1.3.1</span></p>
+      <p class="fname">NetScope <span class="tag">v1.3.3</span></p>
       <p class="fmeta">SwiftUI · AppKit · SQLite · 零第三方依赖 · MIT 许可证</p>
     </div>
     <div class="flinks">

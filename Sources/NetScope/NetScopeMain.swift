@@ -314,13 +314,18 @@ enum HeadlessRunner {
         }
 
         // 可选：把面板离屏渲染成 PNG，用于人工核对排版与官网截图（不依赖屏幕录制权限）。
-        // `--panel-mode settings` 决定面板落点，默认系统功能页；
+        // `--panel-page network|system` 决定渲染哪一页（默认网络页）；
+        // `--panel-mode settings` 渲染独立设置页；
         // `--range day|week|month` 决定流量统计档位（默认实时），demo 模式下历史数据按档位现合成。
         if let index = arguments.firstIndex(of: "--render-panel"), index + 1 < arguments.count {
             let base = arguments[index + 1]
             var showSettings = false
             if let modeIndex = arguments.firstIndex(of: "--panel-mode"), modeIndex + 1 < arguments.count {
                 if arguments[modeIndex + 1] == "settings" { showSettings = true }
+            }
+            var page: PanelRouter.Tab = .network
+            if let pageIndex = arguments.firstIndex(of: "--panel-page"), pageIndex + 1 < arguments.count {
+                if arguments[pageIndex + 1] == "system" { page = .resources }
             }
             var range: TrafficRange = .live
             if let rangeIndex = arguments.firstIndex(of: "--range"), rangeIndex + 1 < arguments.count {
@@ -335,7 +340,7 @@ enum HeadlessRunner {
                 let suffix = scheme == .light ? "light" : "dark"
                 let path = base.replacingOccurrences(of: ".png", with: "-\(suffix).png")
                 if renderPanel(engine: engine, settings: .shared, to: path, scheme: scheme,
-                               showSettings: showSettings, range: range) {
+                               showSettings: showSettings, range: range, page: page) {
                     print("面板快照    : \(path)")
                 } else {
                     print("面板快照    : \(path) 渲染失败")
@@ -392,11 +397,12 @@ enum HeadlessRunner {
                                     to path: String,
                                     scheme: ColorScheme,
                                     showSettings: Bool = false,
-                                    range: TrafficRange = .live) -> Bool {
+                                    range: TrafficRange = .live,
+                                    page: PanelRouter.Tab = .network) -> Bool {
         let router = PanelRouter()
-        router.tab = .system
+        router.tab = page
         router.trafficRange = range
-        if let granularity = range.granularity {
+        if let granularity = range.granularity, page == .network {
             // demo 模式下按档位现合成历史；真实模式下查库
             engine.refreshHistory(range: granularity)
         }
@@ -412,7 +418,7 @@ enum HeadlessRunner {
                                         to path: String,
                                         scheme: ColorScheme) -> Bool {
         let router = PanelRouter()
-        router.tab = .cleanup
+        router.tab = .resources
         router.sort = kind
         let content = DashboardView(engine: engine, settings: .shared, router: router)
             .environment(\.colorScheme, scheme)
