@@ -20,7 +20,7 @@
 |---|---|---|---|
 | 应用包 | `dist/NetScope.app`（已装到 `/Applications`） | 1.3.3（发布产物，同 DMG 内一致） | SHA-256（可执行文件）`429ea1b3b35773bae41d1c4d476e316c567e300a4dad296b01c49d8edafa8406`；DMG `a5ee3db565d991e0b710e8e3adb89102171cfd12e50f29cdaaae0f545fcd8ffb`（即附件 `.sha256` 内容） |
 | 源码 | `~/AiWork/SoftwareDevelopment/NetScope` | 见 git log | — |
-| 界面快照 | `docs/panel.png`、`panel-light.png`、`panel-dark.png`、`panel-day[-dark].png`、`panel-week[-dark].png`、`panel-month[-dark].png`、`panel-settings.png`、`panel-cpu.png`、`panel-memory.png`、`menubar-badge.png`、`menubar-badge-dark.png` | — | 实时 / 日 / 周 / 月四档浅 + 深两套均按 1.3.1 发布版二进制重渲染（720×1120，2× 密度；系统功能页为指标卡新样式，设置页含「外观」卡）。`panel-cpu/memory.png` 为 1.3.0 后期渲染（清理释放页 1.3.1 未改动，仍准确）。离屏渲染 + demo 合成数据，无真实使用记录；`menubar-badge[-dark].png` 为 2× 位图合成（浅 / 深），1.3.1 起 CPU/MEM 两行在段内居中。`panel-history.png` 已随历史页移除而删除 |
+| 界面快照 | `docs/panel-light.png`、`panel-dark.png`、`panel-day[-light/-dark].png`、`panel-week[-light/-dark].png`、`panel-month[-light/-dark].png`、`panel-settings[-light/-dark].png`、`panel-system[-light/-dark].png`、`menubar-badge[-light/-dark].png` | — | **2026-11-30 按 1.3.3 发布版二进制 + demo 合成数据全量重渲染**（720×1120，2× 密度）：网络页四档浅 + 深两套、系统页浅 + 深、设置页浅 + 深、菜单栏徽标浅 + 深。离屏渲染 + demo 合成数据，无真实使用记录。旧命名（`panel.png`、`panel-day.png`、`panel-week.png`、`panel-month.png`、1.2.0 时代的 `panel-cpu/memory.png`）已删除——`panel-cpu/memory` 指向的系统页已由 `panel-system-*.png` 取代 |
 
 - `.app` 整包约 3.9 MB（可执行文件 1,743,488 字节）。其余体积来自 libsqlite3 与 UserNotifications 的链接。
 - **线上已是 v1.3.3**（Release + DMG 附件 + Pages 均已上线，2026-11-30）：仓库 <https://github.com/zdx8/NetScope>，官网 <https://zdx8.github.io/NetScope/>。2026-11-30 起本机代理对 `github.com` 的拦截解除，git push/fetch 已恢复正常直推（Git Data API 复刻降级为兜底，脚本模板见 `/tmp/push_132.py`）
@@ -294,7 +294,7 @@ NetScopeMain (@main)
   组件层新增 `TrafficChartCard`（四档双线曲线）、`TrafficAppList`（应用排行）、`PanelListCard`/`AxStatusBadge`。
 - **路由语义漂移**：`PanelRouter.tab` 的枚举名仍是 `.cleanup/.system`（现语义 = 网络/系统页），属命名债；
   功能映射正确（CPU/内存徽标 → 系统页、网络徽标 → 网络页）。
-- **已知缺口**：`renderPanel` 固定渲染网络页，系统页无 CLI 渲染入口（快照重渲染前需补）。
+- **已补齐**：`renderPanel` 原本固定渲染网络页，系统页无 CLI 渲染入口——2026-11-30 新增 `--panel-page network|system`，快照重渲染缺口关闭。
 
 ### 决策 16：1.3.2 流量归因穿透——转发型代理从应用榜剔除，采集补回环
 
@@ -365,8 +365,8 @@ NetScopeMain (@main)
 - 没有按连接/域名下钻，只有进程维度
 - CPU / 内存没有历史持久化，只有面板内近 N 秒曲线；退出应用即丢失
 - 隧道客户端识别靠进程/应用名匹配（宁漏勿错）；漏识别只是该客户端的转发总和又回到榜上（旧行为），不影响总量
-- `docs/` 界面快照仍是 1.3.1 旧 UI（两页结构「清理释放/系统功能」），1.3.2 已重构为「系统/网络」+ 独立设置页，快照待重渲染；官网截图随之过时
-- 系统页（ResourcesTab）没有离屏渲染 CLI 入口（`renderPanel` 固定渲染网络页），快照重渲染前需先补
+- ~~`docs/` 界面快照仍是 1.3.1 旧 UI~~ → **已解决**（2026-11-30 全量重渲染 + 官网文案同步到 v1.3.3，含「系统/网络」新页面名、归因口径新表述、225 项自检数）
+- ~~系统页（ResourcesTab）没有离屏渲染 CLI 入口~~ → **已解决**（新增 `--panel-page system`）
 
 **已知问题（三档）**
 
