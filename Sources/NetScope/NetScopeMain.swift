@@ -29,6 +29,7 @@ private func installCrashLogger() {
 @main
 struct NetScopeMain {
     private static var retainedDelegate: AppDelegate?
+    private static var instanceLockFD: Int32 = -1
 
     static func main() {
         let arguments = CommandLine.arguments
@@ -49,21 +50,28 @@ struct NetScopeMain {
         application.setActivationPolicy(.accessory)
         installCrashLogger()
 
-        // 单实例：双击两次不应该出现两个菜单栏图标、两份 nettop
+        // 单实例：文件锁 + 同路径应用校验，防止并发启动竞态或冒名 bundle id 阻断
         let bundleID = Bundle.main.bundleIdentifier ?? "com.zdx8.netscope"
         let myPID = ProcessInfo.processInfo.processIdentifier
-        let siblings = NSRunningApplication.runningApplications(withBundleIdentifier: bundleID)
-            .filter { $0.processIdentifier != myPID }
-        if !siblings.isEmpty {
+        let siblings = verifiedSiblings(bundleID: bundleID, myPID: myPID)
+        let lockFD = acquireSingleInstanceLock()
+        if lockFD == nil || !siblings.isEmpty {
+            let token = ReopenCoordinator.readToken()
             DistributedNotificationCenter.default().postNotificationName(
                 NSNotification.Name("com.zdx8.netscope.showPanel"),
                 object: nil,
-                userInfo: nil,
+                userInfo: token.map { ["token": $0] },
                 deliverImmediately: true
             )
+            // 分布式通知为异步 IPC，延迟退出确保消息发出
+            RunLoop.main.run(until: Date().addingTimeInterval(0.15))
             siblings.first?.activate()
             exit(0)
         }
+        instanceLockFD = lockFD ?? -1
+
+        // 提前注册监听，避免启动窗口期内错过第二实例的唤起广播
+        ReopenCoordinator.installEarlyObserver()
 
         // 清理上一次异常退出留下的孤儿 nettop
         let reaped = OrphanReaper.reap()
@@ -75,6 +83,33 @@ struct NetScopeMain {
         application.delegate = delegate
         retainedDelegate = delegate
         application.run()
+    }
+
+    static func verifiedSiblings(bundleID: String, myPID: Int32) -> [NSRunningApplication] {
+        let ownURL = Bundle.main.bundleURL.resolvingSymlinksInPath()
+        let isAppBundle = ownURL.pathExtension == "app"
+        return NSRunningApplication.runningApplications(withBundleIdentifier: bundleID).filter { app in
+            guard app.processIdentifier != myPID else { return false }
+            if isAppBundle, let otherURL = app.bundleURL?.resolvingSymlinksInPath() {
+                return otherURL == ownURL
+            }
+            return true
+        }
+    }
+
+    private static func acquireSingleInstanceLock() -> Int32? {
+        guard let base = FileManager.default.urls(for: .applicationSupportDirectory,
+                                                  in: .userDomainMask).first else { return nil }
+        let dir = base.appendingPathComponent("NetScope", isDirectory: true)
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let lockPath = dir.appendingPathComponent("netscope.lock").path
+        let fd = open(lockPath, O_CREAT | O_RDWR, 0o600)
+        guard fd >= 0 else { return nil }
+        if flock(fd, LOCK_EX | LOCK_NB) == 0 {
+            return fd
+        }
+        close(fd)
+        return nil
     }
 }
 
@@ -110,13 +145,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                             controller.dumpMenuBarGeometry()
                             if tick == 8 {
                                 print("MENUBAR_DUMP_DONE")
-                                exit(0)
+                                self.gracefulExit(0)
                             }
                         }
                     }
                 } else {
                     print("MENUBAR_DUMP_DONE")
-                    exit(0)
+                    self.gracefulExit(0)
                 }
             }
         }
@@ -125,6 +160,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // 这个操作曾在 Picker 回调里二次发送 objectWillChange 导致闪退，留个可复现的检查点。
         if CommandLine.arguments.contains("--test-interval") {
             setvbuf(stdout, nil, _IONBF, 0)
+            Settings.shared.persistenceEnabled = false
             let values = [2, 3, 5, 1]
             for (index, value) in values.enumerated() {
                 DispatchQueue.main.asyncAfter(deadline: .now() + 4 + Double(index) * 2.5) {
@@ -135,9 +171,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             let finish = 4 + Double(values.count) * 2.5 + 3
             DispatchQueue.main.asyncAfter(deadline: .now() + finish) {
                 print("TEST_INTERVAL_DONE alive=\(NSApplication.shared.isRunning)")
-                exit(0)
+                self.gracefulExit(0)
             }
         }
+    }
+
+    private func gracefulExit(_ code: Int32 = 0) -> Never {
+        controller?.shutdown()
+        exit(code)
     }
 
     /// 正常退出路径（菜单「退出」、Cmd+Q、系统注销）走这里。
@@ -184,6 +225,8 @@ enum HeadlessRunner {
     static func run(arguments: [String]) -> Never {
         setvbuf(stdout, nil, _IONBF, 0)
         _ = NSApplication.shared
+        // 无界面自检绝不写回用户真实偏好域
+        Settings.shared.persistenceEnabled = false
 
         print("NetScope 无界面自检 \(AppInfo.version) (\(AppInfo.build))")
 
@@ -199,7 +242,14 @@ enum HeadlessRunner {
             print("采样间隔    : \(clamped)s（由 --interval 指定）")
         }
 
-        let engine = MonitorEngine(requestNotificationPermission: false)
+        // 若已有常驻 GUI 实例运行，禁用历史库写入以免并发写同一 SQLite；
+        // 否则也默认使用临时库，防止自检流量污染用户真实历史统计。
+        let bundleID = Bundle.main.bundleIdentifier ?? "com.zdx8.netscope"
+        let myPID = ProcessInfo.processInfo.processIdentifier
+        let hasHost = !NetScopeMain.verifiedSiblings(bundleID: bundleID, myPID: myPID).isEmpty
+        let tempDBPath = NSTemporaryDirectory() + "netscope-headless-\(myPID).db"
+        let engine = MonitorEngine(requestNotificationPermission: false,
+                                   historyPath: hasHost ? nil : tempDBPath)
         engine.start()
         print("实际采样间隔: \(engine.effectiveInterval)s（settings.sampleInterval=\(Settings.shared.sampleInterval)）")
 
@@ -322,7 +372,12 @@ enum HeadlessRunner {
             }
         }
 
-        engine.stop()
+        engine.shutdown()
+        if !hasHost {
+            for suffix in ["", "-wal", "-shm"] {
+                try? FileManager.default.removeItem(atPath: tempDBPath + suffix)
+            }
+        }
         exit(ok ? 0 : 1)
     }
 

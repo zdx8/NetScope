@@ -21,6 +21,7 @@ public enum ByteFormat {
 
     /// 菜单栏用的极简形式：`1.2M` / `860K` / `12B`。
     public static func compact(_ bytesPerSecond: Double) -> String {
+        guard bytesPerSecond.isFinite else { return "—" }
         let value = max(0, bytesPerSecond)
         if value < 1000 { return "\(Int(value))B" }
         let table: [(Double, String)] = [(1e12, "T"), (1e9, "G"), (1e6, "M"), (1e3, "K")]
@@ -35,6 +36,7 @@ public enum ByteFormat {
     }
 
     private static func scale(_ raw: Double, units: [String]) -> String {
+        guard raw.isFinite else { return "—" }
         let value = max(0, raw)
         var scaled = value
         var index = 0
@@ -55,13 +57,13 @@ public enum ByteFormat {
 public enum PercentFormat {
     /// `42%` / `100%`；无数据时给占位破折号，避免徽标塌成空白。
     public static func text(_ value: Double?) -> String {
-        guard let value else { return "—" }
+        guard let value, value.isFinite else { return "—" }
         return "\(Int(min(max(value, 0), 100).rounded()))%"
     }
 
     /// 只要数字，不要百分号（用于自拼文案，例如「用户 15%」里的 `15`）。
     public static func number(_ value: Double?) -> String {
-        guard let value else { return "—" }
+        guard let value, value.isFinite else { return "—" }
         return "\(Int(min(max(value, 0), 100).rounded()))"
     }
 
@@ -69,6 +71,7 @@ public enum PercentFormat {
     /// 按活动监视器口径，一个进程跑满 8 个核就是 800%。
     /// 低于 10% 时保留一位小数，否则后台进程会全显示成 0%。
     public static func process(_ value: Double) -> String {
+        guard value.isFinite else { return "—" }
         let clamped = max(value, 0)
         if clamped < 10 { return String(format: "%.1f%%", clamped) }
         return "\(Int(clamped.rounded()))%"

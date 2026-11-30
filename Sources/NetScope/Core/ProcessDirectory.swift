@@ -6,6 +6,7 @@ struct ProcessIdentity {
     let displayName: String
     /// 聚合键。同一应用的多进程（主进程 + Helper）必须落到同一个键上。
     let key: String
+    let bundleIdentifier: String?
     let icon: NSImage?
     let isApplication: Bool
 }
@@ -57,11 +58,12 @@ final class ProcessDirectory {
                 identity = ProcessIdentity(
                     displayName: name.isEmpty ? rawName : name,
                     key: path,
+                    bundleIdentifier: nil,
                     icon: ProcessDirectory.daemonIcon,
                     isApplication: false
                 )
             } else {
-                identity = ProcessIdentity(displayName: rawName, key: rawName, icon: nil, isApplication: false)
+                identity = ProcessIdentity(displayName: rawName, key: rawName, bundleIdentifier: nil, icon: nil, isApplication: false)
             }
         }
 
@@ -102,6 +104,7 @@ final class ProcessDirectory {
             table[pid] = ProcessIdentity(
                 displayName: name,
                 key: key,
+                bundleIdentifier: bundleID,
                 icon: application.icon,
                 isApplication: true
             )
@@ -116,7 +119,9 @@ final class ProcessDirectory {
         // 优先取 bundle 自报的显示名。不用 FileManager.displayName 作首选：
         // 它遵循访达"显示所有文件扩展名"的设置，实测会返回 "WorkBuddy.app"。
         var name = ""
+        var bundleID: String?
         if let bundle = Bundle(url: url) {
+            bundleID = bundle.bundleIdentifier
             let info = bundle.localizedInfoDictionary ?? bundle.infoDictionary
             if let display = info?["CFBundleDisplayName"] as? String, !display.isEmpty {
                 name = display
@@ -133,6 +138,7 @@ final class ProcessDirectory {
         let identity = ProcessIdentity(
             displayName: name,
             key: path,
+            bundleIdentifier: bundleID,
             icon: NSWorkspace.shared.icon(forFile: path),
             isApplication: true
         )

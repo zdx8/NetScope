@@ -7,6 +7,8 @@ import Foundation
 /// 而且本机实测沙箱环境下 `top` 直接返回 operation not permitted。
 /// `host_statistics` 是活动监视器自己用的同一套 Mach 接口，开销在微秒级。
 public enum SystemLoadProbe {
+    /// 进程内复用 host port，避免每次采样调用 mach_host_self() 泄漏端口 send right。
+    private static let hostPort: host_t = mach_host_self()
 
     // MARK: - CPU
 
@@ -32,7 +34,7 @@ public enum SystemLoadProbe {
         )
         let result = withUnsafeMutablePointer(to: &info) { pointer in
             pointer.withMemoryRebound(to: integer_t.self, capacity: Int(count)) { rebound in
-                host_statistics(mach_host_self(), HOST_CPU_LOAD_INFO, rebound, &count)
+                host_statistics(Self.hostPort, HOST_CPU_LOAD_INFO, rebound, &count)
             }
         }
         guard result == KERN_SUCCESS else { return nil }
@@ -113,7 +115,7 @@ public enum SystemLoadProbe {
         )
         let result = withUnsafeMutablePointer(to: &stats) { pointer in
             pointer.withMemoryRebound(to: integer_t.self, capacity: Int(count)) { rebound in
-                host_statistics64(mach_host_self(), HOST_VM_INFO64, rebound, &count)
+                host_statistics64(Self.hostPort, HOST_VM_INFO64, rebound, &count)
             }
         }
         guard result == KERN_SUCCESS else { return nil }

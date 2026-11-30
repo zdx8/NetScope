@@ -5,7 +5,9 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 cd "$ROOT"
 
-OUT="${TMPDIR:-/tmp}/netscope-selfcheck"
+OUT_DIR="$(mktemp -d "${TMPDIR:-/tmp}/netscope-selfcheck.XXXXXX")"
+trap 'rm -rf "$OUT_DIR"' EXIT
+OUT="$OUT_DIR/netscope-selfcheck"
 
 swiftc -O -lsqlite3 -o "$OUT" \
   Sources/NetScope/Core/ProcCounters.swift \

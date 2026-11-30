@@ -184,6 +184,10 @@ private struct SettingSegmentRow<Value: Hashable>: View {
     let options: [(Value, String)]
     @Binding var selection: Value
 
+    private var hasExactSelection: Bool {
+        options.contains { $0.0 == selection }
+    }
+
     var body: some View {
         HStack(spacing: Ax.s2) {
             VStack(alignment: .leading, spacing: 1.5) {
@@ -192,6 +196,11 @@ private struct SettingSegmentRow<Value: Hashable>: View {
                     .foregroundStyle(Theme.textPrimary)
                 if let subtitle {
                     Text(subtitle)
+                        .font(.system(size: 10))
+                        .foregroundStyle(Theme.textTertiary)
+                        .lineLimit(1)
+                } else if !hasExactSelection {
+                    Text("当前自定义值：\(String(describing: selection))")
                         .font(.system(size: 10))
                         .foregroundStyle(Theme.textTertiary)
                         .lineLimit(1)

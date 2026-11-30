@@ -1,6 +1,6 @@
 # NetScope 交接文档
 
-> 版本 1.3.2（build 261122.1400）· 2026-11-22 · 本机实测，非交付时回溯文档
+> 版本 1.3.3（build 261130.2055）· 2026-11-30 · 本机实测，非交付时回溯文档
 
 ---
 
@@ -18,13 +18,14 @@
 
 | 交付物 | 路径 | 版本 | 校验 |
 |---|---|---|---|
-| 应用包 | `dist/NetScope.app`（已装到 `/Applications`） | 1.3.2（发布产物，同 DMG 内一致） | SHA-256（可执行文件）`3506c0ce19418a2d45d3a008ff2bc6d7f243e0942877cf21f9cabf297bf25327`；DMG `7e995967b9f76af35ad929918a7ac94a22ac4601a072d36f57904d39d3f50787`（即附件 `.sha256` 内容） |
+| 应用包 | `dist/NetScope.app`（已装到 `/Applications`） | 1.3.3（发布产物，同 DMG 内一致） | SHA-256（可执行文件）`429ea1b3b35773bae41d1c4d476e316c567e300a4dad296b01c49d8edafa8406`；DMG `a5ee3db565d991e0b710e8e3adb89102171cfd12e50f29cdaaae0f545fcd8ffb`（即附件 `.sha256` 内容） |
 | 源码 | `~/AiWork/SoftwareDevelopment/NetScope` | 见 git log | — |
 | 界面快照 | `docs/panel.png`、`panel-light.png`、`panel-dark.png`、`panel-day[-dark].png`、`panel-week[-dark].png`、`panel-month[-dark].png`、`panel-settings.png`、`panel-cpu.png`、`panel-memory.png`、`menubar-badge.png`、`menubar-badge-dark.png` | — | 实时 / 日 / 周 / 月四档浅 + 深两套均按 1.3.1 发布版二进制重渲染（720×1120，2× 密度；系统功能页为指标卡新样式，设置页含「外观」卡）。`panel-cpu/memory.png` 为 1.3.0 后期渲染（清理释放页 1.3.1 未改动，仍准确）。离屏渲染 + demo 合成数据，无真实使用记录；`menubar-badge[-dark].png` 为 2× 位图合成（浅 / 深），1.3.1 起 CPU/MEM 两行在段内居中。`panel-history.png` 已随历史页移除而删除 |
 
 - `.app` 整包约 3.9 MB（可执行文件 1,743,488 字节）。其余体积来自 libsqlite3 与 UserNotifications 的链接。
-- **线上已是 v1.3.2**（Release + DMG 附件 + Pages 均已上线，2026-11-22）：仓库 <https://github.com/zdx8/NetScope>，官网 <https://zdx8.github.io/NetScope/>。推送走 Git Data API 逐字节复刻（本机代理拦 `github.com` 的 git push，见踩坑手册）
-  （Pages 源 = `main` 分支 `/docs`），Release `v1.3.2` 附 `NetScope-macOS-arm64.dmg`（固定命名永久链接）。
+- **线上已是 v1.3.3**（Release + DMG 附件 + Pages 均已上线，2026-11-30）：仓库 <https://github.com/zdx8/NetScope>，官网 <https://zdx8.github.io/NetScope/>。2026-11-30 起本机代理对 `github.com` 的拦截解除，git push/fetch 已恢复正常直推（Git Data API 复刻降级为兜底，脚本模板见 `/tmp/push_132.py`）
+  （Pages 源 = `main` 分支 `/docs`），Release `v1.3.3` 附 `NetScope-macOS-arm64.dmg`（固定命名永久链接）。
+  仓库曾名 `NetScope-macOS`，2026-11-30 改名 `NetScope`（git/Release 旧链接 301 重定向；**Pages 旧地址 404 不重定向**，链接已同步进 docs/README/HANDOVER/使用说明）。
 - 临时签名（`codesign --sign -`），仅本机可双击运行。
 
 ## 3. 怎么跑起来
@@ -571,5 +572,7 @@ netstat -ib -I en0 | awk 'NR==2{print $7}'   # 读两次，与面板"本次累�
 | 2026-11-19 | 1.2.0+ | **排版与紧凑**（用户反馈）：①系统区块三格统计改按 `(内宽−分隔线)/3` 严格等宽（`maxWidth:.infinity` 的「理想宽+剩余均分」规则会让「1 天 9 小时」撑歪列），明细行改左标签右数值；②网络曲线卡整体移除（决策 12），「实时/历史」切换与 `HistorySection` 删除，引擎采集保留，列表高度自适应；③菜单栏徽标收紧 141 → **129 pt**（内边距/分隔带/图标/字号各压 1–2pt）。仍未提交、未发布 |
 | 2026-11-19 | 1.2.1 | **历史流量柱状图（短命版本，当轮被 1.3.0 替换）**：日/周/月按天柱状图（14/8/6 桶），面板加高 520 → 560、清理释放页程序列表 5 → 6 行（174 → 209pt）。真机验证了「芯片点击切换档位」通路。用户随后把需求升级为按时间均值的速率曲线，此版本的柱状图被 1.3.0 的流量统计取代，但面板高度与列表行数沿用 |
 | 2026-11-19 | 1.3.1 | **系统区块定稿 + 面板主题**（用户三轮反馈）：①系统区块改为**指标卡样式**（对齐清理释放页 CPU/内存卡）：左「磁盘占用」琥珀图标 + 24pt 占用率 + 可用/总量明细（可用空间并入此列），右「本机速率」蓝色图标 + 上行在上/下行在下（各带语义色箭头），散热/开机时长撤下（SystemStats 仍采样，恢复展示直接接回）；②设置页新增「外观」卡：主题三档（跟随系统/浅色/深色），机制是在面板宿主视图上设 `NSAppearance`（Theme 语义色为 NSColor 动态色，SwiftUI colorScheme 随 effectiveAppearance 联动），菜单栏徽标不强制；③新增 `Scripts/loadcheck/`（CPU/内存读数受控负载对照：13 项断言全过，内存逐字段对 vm_stat、500MB footprint、timebase、单核口径、4 核满载 +40）；④修 ProcessLoadProbe 注释算术错误（44 天 → 实际约 195 年）；⑤HANDOVER 验证清单第 5 条从退役的 daily_app_traffic 改查 traffic_samples；⑥系统卡两列配比定稿：左右不再对半分（内容长短悬殊导致左空右挤），按 42/58 定宽（`diskColumnWidth` 由面板定宽算出），左列定高 77pt + 明细沉底与下行速率同底线，分隔线通高 74pt（定高框内的 Spacer 安全，外层 maxHeight 提议不会导致贪婪扩张）；⑦磁盘占比数值在标签与明细之间**上下居中**（包一层 `maxHeight: .infinity` 弹性框，列定高下只分到剩余空间）；⑧菜单栏徽标 CPU/MEM 两行在段内**居中**（原右对齐让标签歪向一侧；网络段速率保持右对齐——数字变化时右缘稳定）。发布前全量检查：自检 214 项 + loadcheck 13 项全过、脱敏扫描通过（IP 仅 loopback/0.0.0.0/198.18.0.0 基准段、无用户名/密钥/个人邮箱）、新增 MIT LICENSE 与 DMG 使用说明、DMG 改固定命名。已提交、已发布 |
+| 2026-11-22 | 1.3.2 | **面板重构 + 流量归因穿透 + 菜单栏自救**（见决策 15/16/17）：①面板拆为「系统 / 网络」两页、设置独立成页；②**归因穿透**：转发型代理（FlClash 等）从应用榜剔除、采集补 `-t loopback`，解决「流量全记在 FlClash 名下」；③菜单栏被挤时自动切迷你徽标并销毁重建状态项；④`topApps` 排序改 `ORDER BY SUM()`（裸列名在 GROUP BY 下取的是组内单行值，导致 8.97GB 排第三）；⑤headless 自检超时改按实际采样间隔动态计算；⑥历史库清理旧口径隧道客户端行（FlClash 104.7GB）。自检 215 项全过。已提交、已发布 |
+| 2026-11-30 | 1.3.3 | **全站代码审查后的加固**（用户自行修复为主，本会话复核+补完）：①子进程 `waitpid` 收割（nettop 僵尸不再累积，`kill(pid,0)` 对僵尸返 0 的掩盖问题一并解决）；②`TunnelDetector` 改精确名+bundle id 匹配、加 `dev.warp.` 排除，剔除加 `isTunnelActive` 前置（避免误杀 Warp 终端等真实应用）；③`--demo` 停真实采样通道（防真实流量泄漏进官网截图）；④headless/调试入口不写回用户偏好域（`persistenceEnabled=false`）、历史库用临时路径隔离（不污染用户统计、不与 GUI 双写）；⑤单实例改**文件锁 flock + 同路径校验**（防并发启动竞态与冒名 bundle id 阻断），广播加 token 鉴权与延迟退出；⑥`HistoryStore` 补 `busy_timeout` + 逐步检查 `sqlite3_step` + 失败回滚重排队（此前 `BEGIN` 失败被吞会导致父桶静默清零）；⑦菜单栏自救状态机改「全尺寸连续可见 ≥60s 才清零重建计数」+ 跳过整条菜单栏自动隐藏场景（修满栏机器 12s 周期振荡）；⑧告警仅在真正投递后才写冷却（授权弹窗期间不再吞掉首个告警）、阈值边界改严格大于、暂停时清告警计数；⑨`mach_host_self` 改静态缓存（消除每拍端口权利泄漏）；⑩CSV 解析改行尾反向取字段 + 千分位剥离 + 失败计数（进程名含逗号不再丢整行）；⑪headless 超时按实际间隔自适应；⑫脚本统一 `mktemp -d`（消除 /tmp 符号链接 TOCTOU）；⑬徽标速率进位窗口按最宽串预留、渲染节流 250ms；⑭设置分段控件对候选集外的值显示「当前自定义值」；⑮本会话补完 6 项残留：千分位静默错值、告警阈值边界、暂停告警残留、`stop()` 置 `isPaused` 挡住挂起重启、空库不扫全范围、非 UTF-8 行降级解码。自检 225 项全过 + headless 实测通过。已提交、已发布 |
 | 2026-11-19 | 1.3.0 | **流量统计改造**（用户需求「分为实时，日图表（5分钟平均值）周图表（30分钟平均值）月图表（2小时平均值），程序里面也要同步统计显示」）：①持久化从按天表改为**分层时间桶**（决策 14），`daily_app_traffic` 退役不迁移；②`TrafficRange`（实时/日/周/月）进 `Core`，`PanelRouter` 持有当前档位，图表与**应用列表同步换档**（历史档显示区间内每应用累计排行，图标走 `NSWorkspace`）；③曲线卡以 `RateLinesChart` 回归（自动定标 + 峰值标注 + 起止时间轴）；④`--range day\|week\|month` 渲染参数；⑤自检 194 → **214** 项。真机验证实时→日切换（真实数据渲染 + 列表联动）与收起；周/月由离屏渲染覆盖。未提交、未发布 |
 | 2026-11-18 | 1.1.6 | **合并菜单栏 + 程序占用 + Astryx UI**（用户需求）：①三个 statusItem 合并为一项，内部按 `CPU ｜ 内存 ｜ 网络` 三段排列、竖线分隔，点击按像素区间命中并锚定 popover（整块 141pt，省 18pt）；②`ProcessLoadProbe`（libproc：`proc_pid_rusage` 累计时间差分 + `phys_footprint`）按应用聚合，CPU/内存详情底部加「程序」列表，按占用排序、固定高度内滚动；③网络面板移除系统负载区块与 `showSystemLoad` 设置；④按 meta/astryx 的 `neutral` 令牌重做配色/字号/4pt 间距/圆角/卡片/chip/按钮，三个面板统一 360×520 固定尺寸。**关键坑**：`ri_user_time` 是 mach 节拍（125/3），按纳秒解读会让进程占用小 41 倍。自检 149 → **173** 项断言。`docs/` 截图与官网文案同步重做。未提交、未发布 |

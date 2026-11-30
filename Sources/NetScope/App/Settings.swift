@@ -9,6 +9,8 @@ final class Settings: ObservableObject {
     static let shared = Settings()
 
     private let defaults = UserDefaults.standard
+    /// 无界面自检 / 回归测试期间置为 false，避免把测试参数写进用户真实偏好域。
+    var persistenceEnabled = true
 
     private enum Key {
         static let interval = "sampleInterval"
@@ -79,51 +81,51 @@ final class Settings: ObservableObject {
     /// 二次赋值等于在视图更新期间再发布一次变更，实测会让 App 直接闪退。
     /// 取值范围由 UI（只提供 1/2/3/5）和 init 里的钳制来保证。
     @Published var sampleInterval: Int {
-        didSet { defaults.set(sampleInterval, forKey: Key.interval) }
+        didSet { if persistenceEnabled { defaults.set(sampleInterval, forKey: Key.interval) } }
     }
 
     /// 弹出面板里最多显示多少个应用。
     @Published var maxVisibleRows: Int {
-        didSet { defaults.set(maxVisibleRows, forKey: Key.rows) }
+        didSet { if persistenceEnabled { defaults.set(maxVisibleRows, forKey: Key.rows) } }
     }
 
     /// 网络项在菜单栏里的图标形态（速率 / 趋势图）。
     @Published var networkBarStyle: NetworkBarStyle {
-        didSet { defaults.set(networkBarStyle.rawValue, forKey: Key.networkBarStyle) }
+        didSet { if persistenceEnabled { defaults.set(networkBarStyle.rawValue, forKey: Key.networkBarStyle) } }
     }
 
     /// 菜单栏三项各自独立可见。关掉某一项时它对应的 statusItem 直接 `isVisible = false`，
     /// 而不是销毁重建 —— 重建会让右侧其余图标左右跳一下。
     @Published var menuBarShowsCPU: Bool {
-        didSet { defaults.set(menuBarShowsCPU, forKey: Key.showCPUItem) }
+        didSet { if persistenceEnabled { defaults.set(menuBarShowsCPU, forKey: Key.showCPUItem) } }
     }
 
     @Published var menuBarShowsMemory: Bool {
-        didSet { defaults.set(menuBarShowsMemory, forKey: Key.showMemoryItem) }
+        didSet { if persistenceEnabled { defaults.set(menuBarShowsMemory, forKey: Key.showMemoryItem) } }
     }
 
     @Published var menuBarShowsNetwork: Bool {
-        didSet { defaults.set(menuBarShowsNetwork, forKey: Key.showNetworkItem) }
+        didSet { if persistenceEnabled { defaults.set(menuBarShowsNetwork, forKey: Key.showNetworkItem) } }
     }
 
     /// 某个应用持续占用带宽时发系统通知。
     @Published var alertsEnabled: Bool {
-        didSet { defaults.set(alertsEnabled, forKey: Key.alerts) }
+        didSet { if persistenceEnabled { defaults.set(alertsEnabled, forKey: Key.alerts) } }
     }
 
     /// 告警阈值（MB/s）。低于 0.1 视为无效 —— 钳制放在 init 与 UI 侧，理由同上。
     @Published var alertThresholdMBps: Double {
-        didSet { defaults.set(alertThresholdMBps, forKey: Key.alertThreshold) }
+        didSet { if persistenceEnabled { defaults.set(alertThresholdMBps, forKey: Key.alertThreshold) } }
     }
 
     /// 列表只统计物理链路（此时各行之和不含 VPN 加密副本，但看不到走隧道内的应用）。
     @Published var physicalOnlyList: Bool {
-        didSet { defaults.set(physicalOnlyList, forKey: Key.physicalOnly) }
+        didSet { if persistenceEnabled { defaults.set(physicalOnlyList, forKey: Key.physicalOnly) } }
     }
 
     /// 面板主题（跟随系统 / 浅色 / 深色）。
     @Published var appearanceTheme: AppearanceTheme {
-        didSet { defaults.set(appearanceTheme.rawValue, forKey: Key.appearanceTheme) }
+        didSet { if persistenceEnabled { defaults.set(appearanceTheme.rawValue, forKey: Key.appearanceTheme) } }
     }
 
     /// 开机自动启动。状态以 SMAppService 为准，写失败时回滚开关。

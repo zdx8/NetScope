@@ -73,7 +73,7 @@ enum MenuBarBadge {
 
     private static let percentWidth = ceil(("100%" as NSString)
         .size(withAttributes: [.font: percentFont]).width)
-    private static let rateWidth = ceil(("↓999K" as NSString)
+    private static let rateWidth = ceil(("↓1000K" as NSString)
         .size(withAttributes: [.font: rateFont]).width)
 
     /// 每段的内容宽度（不含分隔线）

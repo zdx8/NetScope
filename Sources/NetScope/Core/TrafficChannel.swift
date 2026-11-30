@@ -16,6 +16,7 @@ final class TrafficChannel {
     private var lastBatchAt: Date?
 
     private(set) var consecutiveFailures = 0
+    private(set) var firstFailureAt: Date?
     private(set) var sampleCount = 0
     private(set) var lastProcessCount = 0
     private(set) var interval = 1
@@ -38,7 +39,6 @@ final class TrafficChannel {
         }
         self.interval = interval
         isRunning = true
-        consecutiveFailures = 0
         lastBatchAt = Date()
         sampler.start(interval: interval, scope: scope) { [weak self] batch in
             Task { @MainActor [weak self] in
@@ -81,9 +81,15 @@ final class TrafficChannel {
         secondsSinceLastBatch > TimeInterval(max(6, interval * 4))
     }
 
+    var failingDuration: TimeInterval {
+        guard let firstFailureAt else { return 0 }
+        return Date().timeIntervalSince(firstFailureAt)
+    }
+
     private func handle(_ batch: [RawCounters]) {
         lastBatchAt = Date()
         consecutiveFailures = 0
+        firstFailureAt = nil
         sampleCount += 1
         lastProcessCount = batch.count
         // 不重置 aggregator：nettop 重启后进程累计值仍来自系统，旧基准依然有效，
@@ -93,6 +99,9 @@ final class TrafficChannel {
     }
 
     private func handleFailure(_ reason: String) {
+        if consecutiveFailures == 0 {
+            firstFailureAt = Date()
+        }
         consecutiveFailures += 1
         isRunning = false
         onFailure?(reason)

@@ -69,6 +69,8 @@ public final class NettopPTY {
     public private(set) var isRunning = false
     public private(set) var batchCount = 0
     private var startedAt: Date?
+    private var currentInterval: Int = 1
+    private var batchOpenedAt: Date?
 
     public init() {}
 
@@ -86,10 +88,12 @@ public final class NettopPTY {
             self.onBatch = onBatch
             self.onFailure = onFailure
             self.batchCount = 0
+            self.currentInterval = max(1, min(interval, 10))
+            self.batchOpenedAt = nil
             self.buffer.removeAll(keepingCapacity: true)
             self.currentBatch.removeAll(keepingCapacity: true)
             do {
-                try self.spawnLocked(interval: max(1, min(interval, 10)), scope: scope)
+                try self.spawnLocked(interval: self.currentInterval, scope: scope)
                 self.installReadSourceLocked()
                 self.isRunning = true
                 self.startedAt = Date()
@@ -205,20 +209,32 @@ public final class NettopPTY {
         }
     }
 
+    private func flushCurrentBatchLocked() {
+        guard !currentBatch.isEmpty else { return }
+        let batch = currentBatch
+        currentBatch.removeAll(keepingCapacity: true)
+        batchOpenedAt = nil
+        batchCount += 1
+        startedAt = Date()
+        onBatch?(batch)
+    }
+
     private func consumeLocked(_ line: String) {
         if NettopCSV.isHeader(line) {
             // 表头出现即代表上一批已经完整下发
-            if !currentBatch.isEmpty {
-                let batch = currentBatch
-                currentBatch.removeAll(keepingCapacity: true)
-                batchCount += 1
-                startedAt = Date()
-                onBatch?(batch)
-            }
+            flushCurrentBatchLocked()
             return
         }
         if let row = NettopCSV.parse(line) {
+            if currentBatch.isEmpty {
+                batchOpenedAt = Date()
+            }
             currentBatch.append(row)
+            // 兜底：若系统版本变化导致表头漏识别，超过 2 个采样周期时按超时切批
+            if let opened = batchOpenedAt,
+               Date().timeIntervalSince(opened) > Double(max(currentInterval * 2, 4)) {
+                flushCurrentBatchLocked()
+            }
         }
     }
 
@@ -241,21 +257,25 @@ public final class NettopPTY {
             let pid = childPID
             // 实测：nettop 在 pty 下**忽略 SIGTERM**（同一命令在管道下会正常退出）。
             // kill(2) 依然返回 0，光看返回值会误判成"已经清理"。因此必须补一刀 SIGKILL，
-            // 否则进程被 launchd 收养后会在后台继续每秒采样。
+            // 并通过 waitpid 收割子进程，避免僵尸进程累积。
             kill(pid, SIGTERM)
-            usleep(80_000)
-            if kill(pid, 0) == 0 {
-                kill(pid, SIGKILL)
+            var status: Int32 = 0
+            if waitpid(pid, &status, WNOHANG) == 0 {
+                usleep(80_000)
+                if waitpid(pid, &status, WNOHANG) == 0 {
+                    kill(pid, SIGKILL)
+                    waitpid(pid, &status, 0)
+                }
             }
             childPID = 0
         }
         isRunning = false
+        batchOpenedAt = nil
         currentBatch.removeAll(keepingCapacity: true)
         buffer.removeAll(keepingCapacity: true)
     }
 
     deinit {
-        if masterFD >= 0 { close(masterFD) }
-        if childPID > 0 { kill(childPID, SIGTERM) }
+        teardownLocked()
     }
 }

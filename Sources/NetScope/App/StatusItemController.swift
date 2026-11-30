@@ -135,7 +135,7 @@ final class StatusItemController: NSObject {
     }
 
     private func bindUpdates() {
-        // 网络与系统负载两条通道各自触发重绘；合并后仍然只有一个按钮要刷
+        // 网络与系统负载两条通道各自触发重绘；合并后按 250ms 节流，避免同帧多次重绘
         let triggers: [AnyPublisher<Void, Never>] = [
             engine.$history.map { _ in () }.eraseToAnyPublisher(),
             engine.$totalDown.map { _ in () }.eraseToAnyPublisher(),
@@ -143,13 +143,13 @@ final class StatusItemController: NSObject {
             engine.$status.map { _ in () }.eraseToAnyPublisher(),
             engine.systemLoad.$cpuPercent.map { _ in () }.eraseToAnyPublisher(),
             engine.systemLoad.$memory.map { _ in () }.eraseToAnyPublisher(),
-            engine.systemLoad.$processRows.map { _ in () }.eraseToAnyPublisher(),
             settings.$networkBarStyle.map { _ in () }.eraseToAnyPublisher(),
             settings.$menuBarShowsCPU.map { _ in () }.eraseToAnyPublisher(),
             settings.$menuBarShowsMemory.map { _ in () }.eraseToAnyPublisher(),
             settings.$menuBarShowsNetwork.map { _ in () }.eraseToAnyPublisher()
         ]
         Publishers.MergeMany(triggers)
+            .throttle(for: .milliseconds(250), scheduler: RunLoop.main, latest: true)
             .sink { [weak self] _ in
                 Task { @MainActor in self?.updateBadge() }
             }
@@ -167,15 +167,10 @@ final class StatusItemController: NSObject {
     }
 
     private func installReopenObserver() {
-        DistributedNotificationCenter.default().addObserver(
-            forName: NSNotification.Name("com.zdx8.netscope.showPanel"),
-            object: nil,
-            queue: .main
-        ) { [weak self] _ in
-            Task { @MainActor in
-                NSApp.activate(ignoringOtherApps: true)
-                self?.showPanel(.network)
-            }
+        ReopenCoordinator.attach { [weak self] in
+            guard let self, !self.isPanelVisible else { return }
+            NSApp.activate(ignoringOtherApps: true)
+            self.showPanel(.network)
         }
     }
 
@@ -201,6 +196,7 @@ final class StatusItemController: NSObject {
     /// 空间恢复 10s 后试回全尺寸；真正满栏时最多重建 2 次就停，不做无限挣扎。
     private var compactBadge = false
     private var compactSince: CFTimeInterval = 0
+    private var fullVisibleSince: CFTimeInterval? = nil
     private var lastRebuildAt: CFTimeInterval = 0
     private var rebuildAttempts = 0
     private var occlusionWatcher: Timer?
@@ -217,6 +213,10 @@ final class StatusItemController: NSObject {
 
     private func reviewBadgeWidth() {
         guard let button = item.button, let window = button.window else { return }
+        // 整条菜单栏自动隐藏时窗口会上移到屏幕顶部外，此时不是被挤，跳过自救
+        if let screen = window.screen ?? NSScreen.main, window.frame.minY >= screen.frame.maxY - 4 {
+            return
+        }
         let visible = window.occlusionState.contains(.visible)
         let now = CACurrentMediaTime()
 
@@ -225,7 +225,7 @@ final class StatusItemController: NSObject {
                 // 迷你徽标至少驻留 10s 再试回全尺寸，避免宽↔窄每 2s 振荡
                 if now - compactSince > 10 {
                     compactBadge = false
-                    rebuildAttempts = 0
+                    fullVisibleSince = nil
                     updateBadge()
                 }
             } else if rebuildAttempts < 2, now - lastRebuildAt > 10 {
@@ -235,9 +235,19 @@ final class StatusItemController: NSObject {
                 recreateStatusItem()
             }
         } else if !visible {
+            fullVisibleSince = nil
             compactBadge = true
             compactSince = now
             updateBadge()
+        } else {
+            // 仅在全尺寸连续可见 ≥ 60s 后才清零 rebuildAttempts，避免满栏机器永久振荡
+            if let since = fullVisibleSince {
+                if now - since >= 60 {
+                    rebuildAttempts = 0
+                }
+            } else {
+                fullVisibleSince = now
+            }
         }
     }
 
@@ -697,5 +707,69 @@ extension StatusItemController: NSPopoverDelegate {
         trace("CLOSE auto t=\(String(format: "%.3f", lastAutoCloseAt)) "
               + "slot=\(String(describing: currentSlot))\n")
         currentSlot = nil
+    }
+}
+
+/// 跨实例唤起面板协调器：使用 0600 启动密钥鉴权并做 ≥2s 节流，
+/// 同时支持在 main() 阶段提前注册监听，避免启动窗口期丢广播。
+@MainActor
+enum ReopenCoordinator {
+    private static let notificationName = NSNotification.Name("com.zdx8.netscope.showPanel")
+    private static var activeToken: String?
+    private static var observerInstalled = false
+    private static var pendingReopen = false
+    private static var lastAcceptedAt: CFTimeInterval = 0
+    private static var handler: (() -> Void)?
+
+    private static var tokenFileURL: URL? {
+        guard let base = FileManager.default.urls(for: .applicationSupportDirectory,
+                                                  in: .userDomainMask).first else { return nil }
+        let dir = base.appendingPathComponent("NetScope", isDirectory: true)
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        return dir.appendingPathComponent("reopen.token")
+    }
+
+    static func readToken() -> String? {
+        guard let url = tokenFileURL else { return nil }
+        return try? String(contentsOf: url, encoding: .utf8)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    static func installEarlyObserver() {
+        guard !observerInstalled else { return }
+        observerInstalled = true
+        let token = UUID().uuidString
+        activeToken = token
+        if let url = tokenFileURL {
+            try? token.write(to: url, atomically: true, encoding: .utf8)
+            _ = chmod(url.path, 0o600)
+        }
+        DistributedNotificationCenter.default().addObserver(
+            forName: notificationName,
+            object: nil,
+            queue: .main
+        ) { notification in
+            let incoming = notification.userInfo?["token"] as? String
+            Task { @MainActor in
+                guard let expected = activeToken, incoming == expected else { return }
+                let now = CACurrentMediaTime()
+                guard now - lastAcceptedAt >= 2.0 else { return }
+                lastAcceptedAt = now
+                if let handler {
+                    handler()
+                } else {
+                    pendingReopen = true
+                }
+            }
+        }
+    }
+
+    static func attach(_ reopenHandler: @escaping () -> Void) {
+        if !observerInstalled { installEarlyObserver() }
+        handler = reopenHandler
+        if pendingReopen {
+            pendingReopen = false
+            reopenHandler()
+        }
     }
 }

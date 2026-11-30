@@ -56,7 +56,9 @@ final class AlertCenter {
         let now = Date()
         var hitKeys = Set<String>()
 
-        for candidate in candidates where candidate.rate >= threshold {
+        // 用严格大于：文案是「持续超过阈值」，恰好等于阈值不应触发，
+        // 且边界抖动（阈值附近徘徊）会被连续 3 拍的要求自然过滤。
+        for candidate in candidates where candidate.rate > threshold {
             hitKeys.insert(candidate.key)
             let count = (consecutiveHits[candidate.key] ?? 0) + 1
             consecutiveHits[candidate.key] = count
@@ -64,8 +66,9 @@ final class AlertCenter {
             guard count >= minConsecutive else { continue }
             if let last = lastAlertAt[candidate.key], now.timeIntervalSince(last) < cooldown { continue }
 
-            lastAlertAt[candidate.key] = now
-            post(name: candidate.name, rate: candidate.rate, threshold: threshold)
+            if post(name: candidate.name, rate: candidate.rate, threshold: threshold) {
+                lastAlertAt[candidate.key] = now
+            }
         }
 
         // 掉到阈值以下的应用要把连续计数清零，否则"连续"会跨越很长的时间
@@ -78,9 +81,11 @@ final class AlertCenter {
         consecutiveHits.removeAll(keepingCapacity: true)
     }
 
-    private func post(name: String, rate: Double, threshold: Double) {
+    @discardableResult
+    private func post(name: String, rate: Double, threshold: Double) -> Bool {
         onAlert?(name, rate)
-        guard isAuthorized, notificationsSupported else { return }
+        guard notificationsSupported else { return true }
+        guard isAuthorized else { return false }
         let content = UNMutableNotificationContent()
         content.title = "\(name) 正在占用带宽"
         content.body = "持续超过 \(ByteFormat.rate(threshold))，当前 \(ByteFormat.rate(rate))"
@@ -92,5 +97,6 @@ final class AlertCenter {
                 NSLog("NetScope: 发送通知失败 — \(error.localizedDescription)")
             }
         }
+        return true
     }
 }

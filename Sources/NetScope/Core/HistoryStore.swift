@@ -91,7 +91,8 @@ final class HistoryStore {
             return nil
         }
         db = handle
-        // WAL 让读写不互相阻塞；数据量很小，正常模式下也没问题，但这样更稳
+        // 设置 busy_timeout 避免外部持锁时瞬间失败；WAL 让读写不互相阻塞
+        _ = exec("PRAGMA busy_timeout=3000;")
         _ = exec("PRAGMA journal_mode=WAL;")
         _ = exec("""
         CREATE TABLE IF NOT EXISTS traffic_samples (
@@ -187,7 +188,12 @@ final class HistoryStore {
         guard sqlite3_prepare_v2(db, upsert, -1, &statement, nil) == SQLITE_OK, let statement else { return }
         defer { sqlite3_finalize(statement) }
 
-        _ = exec("BEGIN IMMEDIATE;")
+        guard exec("BEGIN IMMEDIATE;") else {
+            let code = sqlite3_errcode(db)
+            NSLog("NetScope: HistoryStore BEGIN IMMEDIATE 失败（code=%d），保留 pending 等待下次落盘", code)
+            requeuePending(batch)
+            return
+        }
         let now = Date().timeIntervalSince1970
         for entry in batch.values {
             sqlite3_reset(statement)
@@ -199,46 +205,90 @@ final class HistoryStore {
             sqlite3_bind_int64(statement, 5, Int64(clamping: entry.bytesIn))
             sqlite3_bind_int64(statement, 6, Int64(clamping: entry.bytesOut))
             sqlite3_bind_double(statement, 7, now)
-            sqlite3_step(statement)
+            guard sqlite3_step(statement) == SQLITE_DONE else {
+                let code = sqlite3_errcode(db)
+                NSLog("NetScope: HistoryStore upsert step 失败（code=%d），回滚事务", code)
+                _ = exec("ROLLBACK;")
+                requeuePending(batch)
+                return
+            }
         }
         for parent in parents {
-            Self.reaggregate(parentBucket: parent, in: self)
+            guard Self.reaggregate(parentBucket: parent, in: self) else {
+                _ = exec("ROLLBACK;")
+                requeuePending(batch)
+                return
+            }
         }
-        _ = exec("COMMIT;")
+        if !exec("COMMIT;") {
+            let code = sqlite3_errcode(db)
+            NSLog("NetScope: HistoryStore COMMIT 失败（code=%d），回滚事务", code)
+            _ = exec("ROLLBACK;")
+            requeuePending(batch)
+        }
+    }
+
+    private func requeuePending(_ batch: [String: Pending]) {
+        lock.lock()
+        for (key, entry) in batch {
+            if var existing = pending[key] {
+                existing.bytesIn &+= entry.bytesIn
+                existing.bytesOut &+= entry.bytesOut
+                pending[key] = existing
+            } else {
+                pending[key] = entry
+            }
+        }
+        lock.unlock()
     }
 
     /// 重算一个父桶：删掉旧的聚合行，从 5 分钟源桶重新 SUM。
     /// `parentBucket` 必须是已经对齐到父桶宽度的起始 epoch（调用方用 bucketStart 取整后传入）。
     /// 必须在事务内、持有 db 的线程上调用。
-    static func reaggregate(parentBucket: TimeInterval, in store: HistoryStore) {
-        guard let db = store.db else { return }
+    @discardableResult
+    static func reaggregate(parentBucket: TimeInterval, in store: HistoryStore) -> Bool {
+        guard let db = store.db else { return false }
         let aligned = parentBucket
         let source: Granularity = .fiveMinutes
         for parent: Granularity in [.thirtyMinutes, .twoHours] {
             var delete: OpaquePointer?
             let deleteSQL = "DELETE FROM traffic_samples WHERE granularity=? AND bucket=?;"
-            if sqlite3_prepare_v2(db, deleteSQL, -1, &delete, nil) == SQLITE_OK, let delete {
-                sqlite3_bind_int64(delete, 1, Int64(parent.rawValue))
-                sqlite3_bind_int64(delete, 2, Int64(aligned))
-                sqlite3_step(delete)
-                sqlite3_finalize(delete)
+            guard sqlite3_prepare_v2(db, deleteSQL, -1, &delete, nil) == SQLITE_OK, let delete else {
+                NSLog("NetScope: HistoryStore reaggregate DELETE prepare 失败（code=%d）", sqlite3_errcode(db))
+                return false
             }
+            sqlite3_bind_int64(delete, 1, Int64(parent.rawValue))
+            sqlite3_bind_int64(delete, 2, Int64(aligned))
+            let deleteStep = sqlite3_step(delete)
+            sqlite3_finalize(delete)
+            guard deleteStep == SQLITE_DONE else {
+                NSLog("NetScope: HistoryStore reaggregate DELETE step 失败（code=%d）", sqlite3_errcode(db))
+                return false
+            }
+
             var insert: OpaquePointer?
             let insertSQL = """
             INSERT INTO traffic_samples(granularity, bucket, app_key, app_name, bytes_in, bytes_out, updated_at)
             SELECT ?, ?, app_key, app_name, SUM(bytes_in), SUM(bytes_out), MAX(updated_at)
             FROM traffic_samples WHERE granularity=? AND bucket>=? AND bucket<? GROUP BY app_key;
             """
-            if sqlite3_prepare_v2(db, insertSQL, -1, &insert, nil) == SQLITE_OK, let insert {
-                sqlite3_bind_int64(insert, 1, Int64(parent.rawValue))
-                sqlite3_bind_int64(insert, 2, Int64(aligned))
-                sqlite3_bind_int64(insert, 3, Int64(source.rawValue))
-                sqlite3_bind_int64(insert, 4, Int64(aligned))
-                sqlite3_bind_int64(insert, 5, Int64(aligned + parent.seconds))
-                sqlite3_step(insert)
-                sqlite3_finalize(insert)
+            guard sqlite3_prepare_v2(db, insertSQL, -1, &insert, nil) == SQLITE_OK, let insert else {
+                NSLog("NetScope: HistoryStore reaggregate INSERT prepare 失败（code=%d）", sqlite3_errcode(db))
+                return false
+            }
+            sqlite3_bind_int64(insert, 1, Int64(parent.rawValue))
+            sqlite3_bind_int64(insert, 2, Int64(aligned))
+            sqlite3_bind_int64(insert, 3, Int64(source.rawValue))
+            sqlite3_bind_int64(insert, 4, Int64(aligned))
+            sqlite3_bind_int64(insert, 5, Int64(aligned + parent.seconds))
+            let insertStep = sqlite3_step(insert)
+            sqlite3_finalize(insert)
+            guard insertStep == SQLITE_DONE else {
+                NSLog("NetScope: HistoryStore reaggregate INSERT step 失败（code=%d）", sqlite3_errcode(db))
+                return false
             }
         }
+        return true
     }
 
     // MARK: - 查询

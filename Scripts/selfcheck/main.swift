@@ -52,7 +52,11 @@ do {
     // 行尾 \r\n（pty 未关 OPOST 时会出现）
     expect(NettopCSV.parse("apsd.172,10,20,\r")?.bytesOut == 20, "容忍 CRLF 行尾")
 
-    // 畸形输入
+    // 畸形输入与逗号进程名（M11/M12）
+    let commaName = NettopCSV.parse("my,tool.1234,5564,14301,")
+    expect(commaName?.pid == 1234 && commaName?.rawName == "my,tool" && commaName?.bytesIn == 5564 && commaName?.bytesOut == 14301,
+           "进程名含逗号反向解析")
+    expect(NettopCSV.isHeader("time,bytes_in,bytes_out,"), "宽松识别带前缀的表头")
     expect(NettopCSV.parse("") == nil, "空行忽略")
     expect(NettopCSV.parse("garbage line") == nil, "非 CSV 行忽略")
     expect(NettopCSV.parse("nodot,1,2,") == nil, "缺少 .pid 忽略")
@@ -183,6 +187,12 @@ do {
     expect(ByteFormat.compact(1_200_000) == "1.2M", "菜单栏紧凑格式", detail: ByteFormat.compact(1_200_000))
     expect(ByteFormat.compact(860_000) == "860K", "紧凑格式 K 档", detail: ByteFormat.compact(860_000))
     expect(ByteFormat.compact(0) == "0B", "紧凑格式 0", detail: ByteFormat.compact(0))
+    // H1: NaN / Inf 防御
+    expect(ByteFormat.compact(.nan) == "—", "compact NaN 安全返回占位")
+    expect(ByteFormat.compact(.infinity) == "—", "compact +Inf 安全返回占位")
+    expect(ByteFormat.rate(.nan) == "—", "rate NaN 安全返回占位")
+    expect(ByteFormat.size(double: .infinity) == "—", "size +Inf 安全返回占位")
+    expect(PercentFormat.text(.nan) == "—", "PercentFormat NaN 安全返回占位")
 }
 
 // MARK: - VPN 去重
@@ -194,6 +204,9 @@ do {
     expect(TunnelDetector.isTunnelClient("Stash"), "识别 Stash")
     expect(TunnelDetector.isTunnelClient("sing-box"), "识别 sing-box")
     expect(TunnelDetector.isTunnelClient("CloudflareWARP"), "识别 WARP")
+    expect(!TunnelDetector.isTunnelClient("Warp", bundleIdentifier: "dev.warp.Warp-Stable"), "Warp 终端不误杀")
+    expect(!TunnelDetector.isTunnelClient("Surge-Helper", bundleIdentifier: "com.example.other"), "非代理 bundle 不误杀 surge 子串")
+    expect(TunnelDetector.isTunnelClient("Surge", bundleIdentifier: "com.nssurge.surge-mac"), "Surge bundle 精确识别")
     expect(!TunnelDetector.isTunnelClient(""), "空名不误判")
     expect(!TunnelDetector.isTunnelClient("Safari"), "Safari 不是隧道客户端")
     expect(!TunnelDetector.isTunnelClient("Google Chrome"), "Chrome 不是隧道客户端")

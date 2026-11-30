@@ -14,12 +14,31 @@ import Darwin
 /// 隧道的判据是 `utun*` 上存在 **IPv4 地址**。macOS 会给每个 utun 都发 `fe80::`
 /// 链路本地地址（utun0–4 这类系统内部接口就是这样），用 IPv4 能干净地区分。
 enum TunnelDetector {
-    /// 已知 VPN / 代理客户端。小写子串匹配，覆盖主流实现。
-    /// 宁漏勿错：漏掉只是没去重（回到旧行为），误判会让真实流量消失。
-    private static let clientPatterns = [
-        "flclash", "clash", "mihomo", "stash", "surge", "shadowrocket", "quantumult",
-        "tailscale", "wireguard", "openvpn", "sing-box", "singbox", "v2ray", "xray",
-        "trojan", "hysteria", "warp", "networkserviceproxy"
+    /// 已知 VPN / 代理客户端。
+    /// 宁漏勿错：精确匹配进程名或 bundle identifier（仅对无歧义的厂商名保留子串），
+    /// 避免误伤同名开发者工具（如 Warp 终端）。
+    private static let exactClientNames: Set<String> = [
+        "flclash", "flclashcore", "clash", "clashx", "clash verge", "mihomo", "stash", "surge",
+        "shadowrocket", "quantumult", "quantumult x", "tailscale", "wireguard",
+        "openvpn", "sing-box", "singbox", "v2ray", "xray", "trojan", "hysteria",
+        "cloudflare warp", "cloudflarewarp", "warp-svc", "warpd", "networkserviceproxy"
+    ]
+
+    private static let safeSubstringPatterns: [String] = [
+        "flclash", "shadowrocket", "quantumult", "tailscale", "wireguard",
+        "openvpn", "sing-box", "singbox", "cloudflarewarp", "cloudflare warp",
+        "networkserviceproxy", "mihomo", "hysteria"
+    ]
+
+    private static let clientBundlePrefixes: [String] = [
+        "com.nssurge.", "ws.stash.", "com.stash.", "com.follow.clash",
+        "com.metacubex.", "io.tailscale.", "com.wireguard.", "net.openvpn.",
+        "com.shadowrocket.", "com.quantumult.", "com.cloudflare.1dot1dot1dot1",
+        "com.apple.networkserviceproxy"
+    ]
+
+    private static let excludedBundlePrefixes: [String] = [
+        "dev.warp."
     ]
 
     /// 返回带 IPv4 地址的 `utun*` 接口名。
@@ -50,10 +69,19 @@ enum TunnelDetector {
         !activeTunnelNames().isEmpty
     }
 
-    /// 进程名是否属于已知 VPN 客户端（大小写不敏感，子串匹配）。
-    static func isTunnelClient(_ processName: String) -> Bool {
-        let lowered = processName.lowercased()
+    /// 进程是否属于已知 VPN 客户端（优先匹配 bundleIdentifier，回退精确进程名及无歧义厂商名匹配）。
+    static func isTunnelClient(_ processName: String, bundleIdentifier: String? = nil) -> Bool {
+        if let bundleID = bundleIdentifier?.lowercased(), !bundleID.isEmpty {
+            if excludedBundlePrefixes.contains(where: { bundleID.hasPrefix($0) }) {
+                return false
+            }
+            if clientBundlePrefixes.contains(where: { bundleID.hasPrefix($0) }) {
+                return true
+            }
+        }
+        let lowered = processName.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         guard !lowered.isEmpty else { return false }
-        return clientPatterns.contains { lowered.contains($0) }
+        if exactClientNames.contains(lowered) { return true }
+        return safeSubstringPatterns.contains { lowered.contains($0) }
     }
 }

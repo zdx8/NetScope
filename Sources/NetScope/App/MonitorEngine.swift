@@ -96,9 +96,11 @@ final class MonitorEngine: ObservableObject {
     private var lastTunnelCheck = Date.distantPast
     private var netChannelAbandoned = false
 
-    init(settings: Settings = .shared, requestNotificationPermission: Bool = true) {
+    init(settings: Settings = .shared,
+         requestNotificationPermission: Bool = true,
+         historyPath: String? = HistoryStore.defaultPath()) {
         self.settings = settings
-        self.historyStore = HistoryStore.defaultPath().flatMap { HistoryStore(path: $0) }
+        self.historyStore = historyPath.flatMap { HistoryStore(path: $0) }
         self.historyAvailable = historyStore != nil
         // headless 自检不请求通知权限，避免在无人值守时弹出系统授权对话框
         if settings.alertsEnabled && requestNotificationPermission {
@@ -120,6 +122,10 @@ final class MonitorEngine: ObservableObject {
     }
 
     func stop() {
+        // 置 isPaused：挡住 observeSettings 里挂起的 asyncAfter 重启——
+        // shutdown 后 0.25s 内若恰逢间隔变更，否则会重新 spawn nettop 再退出（孤儿进程）。
+        // togglePause 的恢复路径走 start()，会置回 false，语义兼容。
+        isPaused = true
         watchdog?.invalidate()
         watchdog = nil
         appChannel.stop()
@@ -148,8 +154,15 @@ final class MonitorEngine: ObservableObject {
         historyStore.flush(force: true)
         let points = range.displayPoints
         historySeries = historyStore.series(range, points: points)
-        historyRangeStart = historySeries.first?.time ?? 0
-        historyTopApps = historyStore.topApps(range, since: historyRangeStart)
+        // 空库（首次启动）直接置空排行：since: 0 会扫全保留期的桶，
+        // 且出现「图表空白但排行有数据」的自相矛盾观感。
+        guard let start = historySeries.first?.time else {
+            historyRangeStart = 0
+            historyTopApps = []
+            return
+        }
+        historyRangeStart = start
+        historyTopApps = historyStore.topApps(range, since: start)
     }
 
     func togglePause() {
@@ -157,6 +170,9 @@ final class MonitorEngine: ObservableObject {
             start()
         } else {
             isPaused = true
+            // 清掉告警连续计数：暂停期间的计数残留会在恢复后第一拍凑满，
+            // 弹出一个「暂停前就该弹」的旧告警。
+            alertCenter.reset()
             watchdog?.invalidate()
             watchdog = nil
             appChannel.stop()
@@ -215,20 +231,14 @@ final class MonitorEngine: ObservableObject {
             identityByKey[identity.key] = identity
         }
 
-        // 转发型代理 / VPN 客户端从应用榜剔除（1.3.x 反馈：流量都记到 FlClash 名下）。
-        //
-        // 这类客户端在物理网卡（en*）上的行是**全体走代理应用的总和**——同一份字节
-        // 在归属上出现了两次：TUN 模式下应用流量在 utun 上已归应用本身；系统代理
-        // 模式下应用流量经 loopback 采集（见 InterfaceScope.external）也归了应用本身。
-        // 客户端行不再是任何应用的「独占流量」，保留它只会霸榜。
-        //
-        // 不加「隧道是否激活」的前置条件：FlClash 开着系统代理时 utun 可能没有 IPv4
-        // （TunnelDetector 判非活动），但它的 en* 行依旧是转发总和，同样要剔除。
-        // 代价是客户端自己的少量自用流量（更新检查、API 心跳）随之隐藏，量级极小。
+        // 仅在活动隧道存在时剔除已知转发型代理 / VPN 客户端，
+        // 避免无隧道时误杀客户端自身或同名工具的流量。
         let candidates = delta.processes.filter { row in
-            guard let key = keyByPID[row.pid],
+            guard isTunnelActive,
+                  let key = keyByPID[row.pid],
                   let identity = identityByKey[key] else { return true }
-            return !TunnelDetector.isTunnelClient(identity.displayName)
+            return !TunnelDetector.isTunnelClient(identity.displayName,
+                                                  bundleIdentifier: identity.bundleIdentifier)
         }
 
         let merged = AppAggregation.merge(candidates) { keyByPID[$0.pid] ?? $0.rawName }
@@ -249,7 +259,8 @@ final class MonitorEngine: ObservableObject {
                 up: total.upPerSecond,
                 isApplication: identity.isApplication,
                 isAggregate: false,
-                isTunnelClient: isTunnelActive && TunnelDetector.isTunnelClient(identity.displayName)
+                isTunnelClient: isTunnelActive && TunnelDetector.isTunnelClient(identity.displayName,
+                                                                                  bundleIdentifier: identity.bundleIdentifier)
             ))
         }
 
@@ -272,8 +283,8 @@ final class MonitorEngine: ObservableObject {
         peakRowTotal = built.map(\.total).max() ?? 0
         self.processCount = processCount
 
-        // 历史：按应用累计本周期增量，口径与面板列表一致（external）
-        if let historyStore {
+        // 历史：按应用累计本周期增量，固定只写入 external 口径（避免切 physicalOnlyList 混采）
+        if let historyStore, appChannel.scope == .external {
             var entries: [HistoryStore.AppEntry] = []
             entries.reserveCapacity(merged.count)
             for total in merged where total.deltaIn > 0 || total.deltaOut > 0 {
@@ -379,11 +390,12 @@ final class MonitorEngine: ObservableObject {
             appChannel.restart()
         }
 
-        // 物理通道沉默 → 重建；连续失败则放弃，总量退化为全接口合计
+        // 物理通道沉默或失败 → 重建；连续失败则放弃，总量退化为全接口合计
         guard isUsingPhysicalTotal, !netChannelAbandoned else { return }
-        if netChannel.isStalled, now.timeIntervalSince(lastNetRestartAt) > 5 {
+        if (netChannel.isStalled || (!netChannel.isRunning && netChannel.consecutiveFailures > 0)),
+           now.timeIntervalSince(lastNetRestartAt) > 5 {
             lastNetRestartAt = now
-            if netChannel.consecutiveFailures >= 5 {
+            if netChannel.consecutiveFailures >= 5 || (netChannel.consecutiveFailures >= 2 && netChannel.failingDuration > 30) {
                 abandonNetChannel()
             } else {
                 netChannel.restart()
@@ -420,6 +432,14 @@ final class MonitorEngine: ObservableObject {
     /// 「曲线铺满 + 列表满档 + 含聚合行 + 超长应用名 + GB 级累计」这些
     /// 只有真实运行一分钟后才会出现的状态。正常路径不会走到这里。
     func loadDemoData(tunnelActive: Bool = false) {
+        // 先停掉真实采样通道与看门狗，防止渲染多张截图期间真实流量覆盖演示数据
+        isPaused = true
+        watchdog?.invalidate()
+        watchdog = nil
+        appChannel.stop()
+        netChannel.stop()
+        systemLoad.stop()
+
         var demo = RateHistory(capacity: history.capacity)
         let slots = history.capacity
         for index in 0..<slots {
