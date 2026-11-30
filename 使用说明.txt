@@ -34,4 +34,4 @@ NetScope — macOS 菜单栏网络监视器
 如需清空统计，一并删除 ~/Library/Application Support/NetScope/ 目录。
 
 许可证：MIT（见随附 LICENSE 文件）
-项目主页：https://github.com/zdx8/NetScope-macOS
+项目主页：https://github.com/zdx8/NetScope

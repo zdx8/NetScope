@@ -1,6 +1,6 @@
 # NetScope
 
-> 官网 <https://zdx8.github.io/NetScope-macOS/> · 下载 [Releases](https://github.com/zdx8/NetScope-macOS/releases/latest)
+> 官网 <https://zdx8.github.io/NetScope/> · 下载 [Releases](https://github.com/zdx8/NetScope/releases/latest)
 
 macOS 菜单栏常驻的**应用级网络流量监控**。SwiftUI 原生，约 1.9 MB 可执行文件，无 root 权限、
 无内核扩展、无系统扩展、零第三方依赖。

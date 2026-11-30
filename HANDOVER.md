@@ -23,7 +23,7 @@
 | 界面快照 | `docs/panel.png`、`panel-light.png`、`panel-dark.png`、`panel-day[-dark].png`、`panel-week[-dark].png`、`panel-month[-dark].png`、`panel-settings.png`、`panel-cpu.png`、`panel-memory.png`、`menubar-badge.png`、`menubar-badge-dark.png` | — | 实时 / 日 / 周 / 月四档浅 + 深两套均按 1.3.1 发布版二进制重渲染（720×1120，2× 密度；系统功能页为指标卡新样式，设置页含「外观」卡）。`panel-cpu/memory.png` 为 1.3.0 后期渲染（清理释放页 1.3.1 未改动，仍准确）。离屏渲染 + demo 合成数据，无真实使用记录；`menubar-badge[-dark].png` 为 2× 位图合成（浅 / 深），1.3.1 起 CPU/MEM 两行在段内居中。`panel-history.png` 已随历史页移除而删除 |
 
 - `.app` 整包约 3.9 MB（可执行文件 1,743,488 字节）。其余体积来自 libsqlite3 与 UserNotifications 的链接。
-- **线上已是 v1.3.2**（Release + DMG 附件 + Pages 均已上线，2026-11-22）：仓库 <https://github.com/zdx8/NetScope-macOS>，官网 <https://zdx8.github.io/NetScope-macOS/>。推送走 Git Data API 逐字节复刻（本机代理拦 `github.com` 的 git push，见踩坑手册）
+- **线上已是 v1.3.2**（Release + DMG 附件 + Pages 均已上线，2026-11-22）：仓库 <https://github.com/zdx8/NetScope>，官网 <https://zdx8.github.io/NetScope/>。推送走 Git Data API 逐字节复刻（本机代理拦 `github.com` 的 git push，见踩坑手册）
   （Pages 源 = `main` 分支 `/docs`），Release `v1.3.2` 附 `NetScope-macOS-arm64.dmg`（固定命名永久链接）。
 - 临时签名（`codesign --sign -`），仅本机可双击运行。
 
