@@ -251,9 +251,9 @@ final class StatusItemController: NSObject {
         }
     }
 
-    /// 销毁当前状态项并重新创建。徽标图像、点击命中、popover 锚点都动态取
-    /// `item.button`，无需重装监视器。
+    /// 销毁当前状态项并重新创建。重建前先收起弹出面板避免留下悬空锚点弹窗。
     private func recreateStatusItem() {
+        closeAllPopovers()
         NSStatusBar.system.removeStatusItem(item)
         item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         configureItem()
@@ -377,6 +377,7 @@ final class StatusItemController: NSObject {
         // 不该被记成「用户点徽标收起」，否则下一次点徽标会白点一次
         if popover?.isShown == true { suppressCloseTracking = true }
         popover?.performClose(nil)
+        fallbackWindow?.orderOut(nil)
         currentSlot = nil
     }
 
@@ -555,13 +556,17 @@ final class StatusItemController: NSObject {
         }
 
         if isButtonVisibleInMenuBar, let button = item.button {
+            fallbackWindow?.orderOut(nil)
             let popover = panelPopover()
             if !popover.isShown {
                 popover.show(relativeTo: anchorRect(for: slot, in: button),
                              of: button,
                              preferredEdge: .minY)
             }
-            popover.contentViewController?.view.window?.makeKey()
+            if let window = popover.contentViewController?.view.window {
+                window.makeKey()
+                window.acceptsMouseMovedEvents = true
+            }
             currentSlot = slot
             return
         }
@@ -687,9 +692,20 @@ final class StatusItemController: NSObject {
         }
     }
 
-    /// 退出前必须显式停掉采样器：nettop 是子进程，主进程被信号终止时
+    /// 退出前必须显式停掉采样器与各类监听器：nettop 是子进程，主进程被信号终止时
     /// 内核不会替我们回收它，会留下孤儿进程持续占 CPU。
     func shutdown() {
+        occlusionWatcher?.invalidate()
+        occlusionWatcher = nil
+        if let monitor = mouseMonitor {
+            NSEvent.removeMonitor(monitor)
+            mouseMonitor = nil
+        }
+        if let observer = fallbackResignObserver {
+            NotificationCenter.default.removeObserver(observer)
+            fallbackResignObserver = nil
+        }
+        closeAllPopovers()
         engine.shutdown()
     }
 }

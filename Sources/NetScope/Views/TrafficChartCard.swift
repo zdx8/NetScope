@@ -4,6 +4,7 @@ import SwiftUI
 struct TrafficChartCard: View {
     @ObservedObject var engine: MonitorEngine
     @ObservedObject var router: PanelRouter
+    @ObservedObject private var settings = Settings.shared
 
     @State private var hoverIndex: Int?
 
@@ -79,7 +80,9 @@ struct TrafficChartCard: View {
 
     private func rangeHelp(_ option: TrafficRange) -> String {
         switch option {
-        case .live: return "当前每秒速率（近 60 秒曲线）"
+        case .live:
+            let window = engine.history.capacity * settings.sampleInterval
+            return "当前每秒速率（近 \(window) 秒曲线）"
         case .day: return "过去 24 小时，5 分钟平均值"
         case .week: return "过去 7 天，30 分钟平均值"
         case .month: return "过去 30 天，2 小时平均值"
@@ -92,19 +95,23 @@ struct TrafficChartCard: View {
         let points = engine.history.points
         let up = points.map(\.up)
         let down = points.map(\.down)
-        let peak = max(up.max() ?? 0, down.max() ?? 0, 1)
+        let peak = max(up.max() ?? 0, down.max() ?? 0)
+        let interval = settings.sampleInterval
+        let spanSeconds = points.count >= 2
+            ? (points.count - 1) * interval
+            : engine.history.capacity * interval
 
         return VStack(spacing: Ax.s1) {
             liveSummaryOrHover(up: up, down: down, peak: peak)
             SmoothRateChart(up: up, down: down, hoverIndex: $hoverIndex)
-            chartFooter(startLabel: "60 秒前", endLabel: "现在")
+            chartFooter(startLabel: "\(spanSeconds) 秒前", endLabel: "现在")
         }
     }
 
     @ViewBuilder
     private func liveSummaryOrHover(up: [Double], down: [Double], peak: Double) -> some View {
         if let idx = hoverIndex, idx >= 0, idx < up.count, idx < down.count {
-            let secondsAgo = (up.count - 1 - idx) * Settings.shared.sampleInterval
+            let secondsAgo = (up.count - 1 - idx) * settings.sampleInterval
             let timeText = secondsAgo == 0 ? "现在" : "\(secondsAgo) 秒前"
             hoverReadoutRow(time: timeText, upRate: up[idx], downRate: down[idx])
         } else {
@@ -133,8 +140,29 @@ struct TrafficChartCard: View {
 
     private var historyRates: (up: [Double], down: [Double]) {
         let interval = bucketInterval
-        return (engine.historySeries.map { Double($0.bytesOut) / interval },
-                engine.historySeries.map { Double($0.bytesIn) / interval })
+        // 锚定到历史快照采集时刻，避免停留在历史页时实时采样触发重绘把分母每秒拉大导致末桶衰减
+        let snapshotAt = engine.historySnapshotAt > 0
+            ? engine.historySnapshotAt
+            : Date().timeIntervalSince1970
+        let up = engine.historySeries.map { point -> Double in
+            let divisor = effectiveDuration(for: point.time, width: interval, now: snapshotAt)
+            return Double(point.bytesOut) / divisor
+        }
+        let down = engine.historySeries.map { point -> Double in
+            let divisor = effectiveDuration(for: point.time, width: interval, now: snapshotAt)
+            return Double(point.bytesIn) / divisor
+        }
+        return (up, down)
+    }
+
+    /// 历史桶的有效时长：已结束的桶用完整桶宽，当前正在累积的最后一个桶按快照时刻已流逝秒数算均值，
+    /// 避免 2 小时桶刚过几分钟时速率被除以 7200 形成断崖跌落。
+    private func effectiveDuration(for bucketStart: TimeInterval, width: Double, now: TimeInterval) -> Double {
+        let elapsed = now - bucketStart
+        if elapsed > 0 && elapsed < width {
+            return max(elapsed, 1.0)
+        }
+        return width
     }
 
     private var historyTotals: (up: UInt64, down: UInt64) {
@@ -145,7 +173,7 @@ struct TrafficChartCard: View {
     private var historySection: some View {
         let rates = historyRates
         let series = engine.historySeries
-        let peak = max(rates.up.max() ?? 0, rates.down.max() ?? 0, 1)
+        let peak = max(rates.up.max() ?? 0, rates.down.max() ?? 0)
 
         return VStack(spacing: Ax.s1) {
             historySummaryOrHover(rates: rates, series: series, peak: peak)

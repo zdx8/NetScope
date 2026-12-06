@@ -34,7 +34,7 @@
   <!-- ============ Hero ============ -->
   <section class="hero">
     <div class="wrap hero-inner">
-      <p class="pill"><span class="dot"></span>v1.3.3 · Apple 芯片 · macOS 14+</p>
+      <p class="pill"><span class="dot"></span>v1.4.0 · Apple 芯片 · macOS 14+</p>
       <h1>点开就知道，<br>刚才到底是谁在跑流量。</h1>
       <p class="lede">
         菜单栏常驻三段数值——网络速率、CPU、内存，点哪段弹哪段详情。
@@ -43,7 +43,7 @@
       </p>
       <div class="cta">
         <a class="btn primary" href="https://github.com/zdx8/NetScope/releases/latest/download/NetScope-macOS-arm64.dmg">
-          下载 v1.3.3
+          下载 v1.4.0
         </a>
         <a class="btn" href="https://github.com/zdx8/NetScope">查看源码</a>
       </div>
@@ -230,11 +230,12 @@
         <article class="craft">
           <span class="c-num">01</span>
           <h3>数据从哪来</h3>
-          <p>不引依赖，把系统自带的 <code>nettop</code> 接到伪终端上实时读：</p>
-          <pre><code>nettop -P -x -L 0 -s 1 -J bytes_in,bytes_out -t external</code></pre>
+          <p>不引依赖，把系统自带的 <code>nettop</code> 接到伪终端上实时读应用归属，总量则直接读网卡硬件计数：</p>
+          <pre><code>nettop -P -x -L 0 -s 1 -J bytes_in,bytes_out -t external -t undefined</code></pre>
           <ul>
             <li><code>-L N</code> 的采样窗口固定 30 秒，与 N 无关——没法秒级，所以接 pty 自己读；</li>
             <li>pty 让全缓冲变行缓冲，进程退出先 <code>SIGTERM</code> 再补 <code>SIGKILL</code>（实测 nettop 在 pty 下忽略 TERM）；</li>
+            <li>总量走 <code>sysctl</code> 读网卡的 64 位计数，不漏计短命连接，也不多开一个 nettop 子进程；</li>
             <li>输出是进程自启动以来的累计字节，速率靠两次采样差分。</li>
           </ul>
         </article>
@@ -254,8 +255,8 @@
           <h3>凭什么敢说轻</h3>
           <ul>
             <li>主进程 CPU 0.06%、内存 32 MB（10 秒均值实测）；</li>
-            <li>两个 nettop 子进程各 0.1%、6 MB；</li>
-            <li>可执行文件 1 MB，装进菜单栏就安静待着。</li>
+            <li>只常驻一个 nettop 子进程（总量走 syscall，不再多开一个）；</li>
+            <li>可执行文件 2 MB，装进菜单栏就安静待着。</li>
           </ul>
         </article>
 
@@ -289,7 +290,7 @@
           <pre><code>git clone https://github.com/zdx8/NetScope.git
 cd NetScope
 bash Scripts/build_app.sh</code></pre>
-          <p class="note">首次构建约 24 秒，增量 6–7 秒。产物在 <code>dist/NetScope.app</code>；另附 225 项自检与受控负载校准脚本。</p>
+          <p class="note">首次构建约 24 秒，增量 6–7 秒。产物在 <code>dist/NetScope.app</code>；另附 239 项自检与受控负载校准脚本。</p>
         </div>
       </div>
     </div>
@@ -301,8 +302,8 @@ bash Scripts/build_app.sh</code></pre>
       <p class="eyebrow">已知限制</p>
       <h2>先说清楚，再用得放心。</h2>
       <ul class="limits">
-        <li><strong>只统计 TCP / UDP socket。</strong>ICMP、部分 RAW socket 不计入，与「活动监视器」的数字不完全一致。</li>
-        <li><strong>loopback 被排除。</strong><code>127.0.0.1</code> 上的通信不显示。</li>
+        <li><strong>只统计 TCP / UDP socket。</strong>ICMP、部分 RAW socket 不计入，与「活动监视器」的数字不完全一致；总量则直接读网卡硬件计数，不受此限制。</li>
+        <li><strong>loopback 按需采集。</strong>直连 / TUN 模式下不采 <code>127.0.0.1</code>（避免本机 IPC 变成假流量）；检测到系统代理开启时才采集，此时应用流量经回环转发才能归到原应用。</li>
         <li><strong>走 TUN 型 VPN 时，各应用之和与总量仍不严格相等。</strong>转发型代理（FlClash 等）的转发总和已从应用榜剔除，流量归到真实应用身上；但回环上的本机 IPC 计入应用侧，加密开销只出现在总量侧。</li>
         <li><strong>只跑 IPv6 的隧道识别不到。</strong>判据是 <code>utun*</code> 上有 IPv4 地址（macOS 会给每个 utun 都发 <code>fe80::</code>，用 IPv4 才能干净区分）。</li>
         <li><strong>面板打开时菜单栏状态项会有系统高亮底。</strong>这是 NSPopover 锚定绘制的高亮层，按钮状态管不了。</li>
@@ -316,7 +317,7 @@ bash Scripts/build_app.sh</code></pre>
 <footer class="footer">
   <div class="wrap footer-inner">
     <div>
-      <p class="fname">NetScope <span class="tag">v1.3.3</span></p>
+      <p class="fname">NetScope <span class="tag">v1.4.0</span></p>
       <p class="fmeta">SwiftUI · AppKit · SQLite · 零第三方依赖 · MIT 许可证</p>
     </div>
     <div class="flinks">

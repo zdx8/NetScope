@@ -7,14 +7,22 @@ struct ProcessListSection: View {
     var accent: Color
     var onClose: (ProcessUsageRow) -> Void
 
-    private var sorted: [ProcessUsageRow] {
+    private func sortedRows() -> [ProcessUsageRow] {
         switch sort {
-        case .cpu: return rows.sorted { $0.cpu > $1.cpu }
-        case .memory: return rows.sorted { $0.memory > $1.memory }
+        case .cpu:
+            return rows.sorted { lhs, rhs in
+                if lhs.cpu == rhs.cpu { return lhs.id < rhs.id }
+                return lhs.cpu > rhs.cpu
+            }
+        case .memory:
+            return rows.sorted { lhs, rhs in
+                if lhs.memory == rhs.memory { return lhs.id < rhs.id }
+                return lhs.memory > rhs.memory
+            }
         }
     }
 
-    private var peak: Double {
+    private func peakValue(for sorted: [ProcessUsageRow]) -> Double {
         switch sort {
         case .cpu: return max(sorted.first?.cpu ?? 0, 0.1)
         case .memory: return max(Double(sorted.first?.memory ?? 0), 1)
@@ -22,7 +30,11 @@ struct ProcessListSection: View {
     }
 
     var body: some View {
-        PanelListCard {
+        let sorted = sortedRows()
+        let peak = peakValue(for: sorted)
+        let lastID = sorted.last?.id
+
+        return PanelListCard {
             header
         } content: {
             if sorted.isEmpty {
@@ -43,7 +55,7 @@ struct ProcessListSection: View {
                                    peak: peak,
                                    accent: accent,
                                    onClose: onClose)
-                    if row.id != sorted.last?.id {
+                    if row.id != lastID {
                         AxDivider(inset: Ax.s3 + 24)
                     }
                 }
@@ -171,6 +183,9 @@ private struct ProcessRowView: View {
         }
         .accessibilityElement(children: .ignore)
         .accessibilityLabel(accessibilityText)
+        .accessibilityAction(named: "关闭应用") {
+            if row.canClose { onClose(row) }
+        }
     }
 
     private var closeOverlayButton: some View {

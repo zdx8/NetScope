@@ -13,6 +13,7 @@ swiftc -O -lsqlite3 -o "$OUT" \
   Sources/NetScope/Core/ProcCounters.swift \
   Sources/NetScope/Core/TrafficAggregator.swift \
   Sources/NetScope/Core/NettopPTY.swift \
+  Sources/NetScope/Core/PhysicalInterfaceProbe.swift \
   Sources/NetScope/Core/TunnelDetector.swift \
   Sources/NetScope/Core/HistoryStore.swift \
   Sources/NetScope/Core/TrafficRange.swift \

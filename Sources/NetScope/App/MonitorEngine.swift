@@ -18,12 +18,10 @@ struct AppTrafficRow: Identifiable {
 
 /// 把采样器、差分器、进程目录、用户偏好串起来，向界面暴露一份可直接渲染的快照。
 ///
-/// 两条采样通道：
-/// - `appChannel`（`.external`）—— 提供**应用归属**，能看到走 VPN 隧道内的应用
-/// - `netChannel`（`.physical`）—— 提供**总量**，只算真实网卡字节
-///
-/// 只用一条通道无法同时满足两者：全接口会把 VPN 加密开销和应用明文各算一次（总量翻倍），
-/// 只算物理接口则看不到隧道内的应用（列表里只剩 VPN 客户端）。
+/// 两条采样路径：
+/// - `appChannel`（`nettop`）—— 提供**应用归属**，默认 `-t external`（系统代理开启时自动附加 `-t loopback`）
+/// - `physicalProbe`（`sysctl NET_RT_IFLIST2`）—— 提供**物理网卡硬件总量**，直接读取 `en*` 64 位计数，
+///   不重复计入 VPN 加密副本，且不会漏计短命连接或首包，省掉第二个 `nettop` 子进程。
 @MainActor
 final class MonitorEngine: ObservableObject {
     enum Status: Equatable {
@@ -56,11 +54,13 @@ final class MonitorEngine: ObservableObject {
     /// 当前显示的这批应用里最大的吞吐，用于把进度条归一化
     @Published private(set) var peakRowTotal: Double = 0
 
-    // VPN 相关
+    // VPN / 代理相关
     /// 系统存在带 IPv4 地址的 utun 接口
     @Published private(set) var isTunnelActive = false
     @Published private(set) var tunnelNames: [String] = []
-    /// 总量是否来自物理网卡通道（false 表示已退化为全接口合计）
+    /// 系统代理（HTTP/HTTPS/SOCKS/PAC）是否启用
+    @Published private(set) var isSystemProxyActive = false
+    /// 总量是否来自物理网卡硬件计数（false 表示已退化为应用通道合计）
     @Published private(set) var isUsingPhysicalTotal = true
 
     // 历史（分层时间桶持久化：5 分钟 / 30 分钟 / 2 小时）
@@ -70,12 +70,19 @@ final class MonitorEngine: ObservableObject {
     @Published private(set) var historyTopApps: [HistoryStore.AppEntry] = []
     /// 当前档位范围的起始 epoch（给 UI 标注「过去 24 小时 / 7 天 / 30 天」）
     @Published private(set) var historyRangeStart: TimeInterval = 0
+    /// 历史快照对应的采集时刻（用于稳定计算末桶已流逝时长，避免停留在历史页时分母每秒增长导致衰减）
+    @Published private(set) var historySnapshotAt: TimeInterval = 0
     @Published private(set) var historyAvailable = false
     /// `--demo` 模式标志：历史视图用合成数据，`refreshHistory` 据此跳过真实库读取
     private var demoLoaded = false
+    private var historyLoadGen: UInt64 = 0
+    private var pendingRestartWork: DispatchWorkItem?
 
     private let appChannel = TrafficChannel(scope: .external)
-    private let netChannel = TrafficChannel(scope: .physical)
+    private var physicalProbe = PhysicalInterfaceProbe()
+    private var physicalTimer: Timer?
+    private var physicalSampleCount = 0
+    private var physicalConsecutiveFailures = 0
     private let directory = ProcessDirectory()
     private let settings: Settings
     private let alertCenter = AlertCenter()
@@ -92,9 +99,8 @@ final class MonitorEngine: ObservableObject {
     private var batchesSincePrune = 0
 
     private var lastAppRestartAt = Date.distantPast
-    private var lastNetRestartAt = Date.distantPast
     private var lastTunnelCheck = Date.distantPast
-    private var netChannelAbandoned = false
+    private var physicalProbeAbandoned = false
 
     init(settings: Settings = .shared,
          requestNotificationPermission: Bool = true,
@@ -115,6 +121,8 @@ final class MonitorEngine: ObservableObject {
 
     func start() {
         isPaused = false
+        physicalProbeAbandoned = false
+        physicalConsecutiveFailures = 0
         refreshTunnelState(force: true)
         launchChannels()
         systemLoad.start(interval: settings.sampleInterval)
@@ -122,14 +130,16 @@ final class MonitorEngine: ObservableObject {
     }
 
     func stop() {
-        // 置 isPaused：挡住 observeSettings 里挂起的 asyncAfter 重启——
-        // shutdown 后 0.25s 内若恰逢间隔变更，否则会重新 spawn nettop 再退出（孤儿进程）。
+        // 置 isPaused：挡住 observeSettings 里挂起的防抖重启——
+        // shutdown 后若恰逢间隔变更，否则会重新 spawn nettop 再退出（孤儿进程）。
         // togglePause 的恢复路径走 start()，会置回 false，语义兼容。
         isPaused = true
+        pendingRestartWork?.cancel()
+        pendingRestartWork = nil
         watchdog?.invalidate()
         watchdog = nil
         appChannel.stop()
-        netChannel.stop()
+        stopPhysicalTimer()
         systemLoad.stop()
         historyStore?.flush(force: true)
         status = .paused
@@ -141,28 +151,50 @@ final class MonitorEngine: ObservableObject {
         historyStore?.close()
     }
 
-    /// 读取历史统计（面板打开 / 档位切换时调用）。先 flush 一次，让刚采集的数据也能看到。
+    /// 读取历史统计（面板打开 / 档位切换时调用）。
     ///
-    /// 日视图查 5 分钟层（288 桶）、周视图查 30 分钟层（336 桶）、月视图查 2 小时层（360 桶），
-    /// 行数都在几千以内。demo 模式（`--demo`）注入的是合成历史数据，跳过真实库读取。
-    func refreshHistory(range: HistoryStore.Granularity) {
+    /// 默认走后台串行队列异步落盘并查询，避免在主线程 `queue.sync` 阻塞面板弹出；
+    /// 离屏渲染等同步入口可传 `synchronous: true`。
+    func refreshHistory(range: HistoryStore.Granularity, synchronous: Bool = false) {
         guard !demoLoaded else {
             loadDemoHistory(range)
             return
         }
         guard let historyStore else { return }
-        historyStore.flush(force: true)
+        historyLoadGen &+= 1
+        let gen = historyLoadGen
         let points = range.displayPoints
-        historySeries = historyStore.series(range, points: points)
-        // 空库（首次启动）直接置空排行：since: 0 会扫全保留期的桶，
-        // 且出现「图表空白但排行有数据」的自相矛盾观感。
-        guard let start = historySeries.first?.time else {
-            historyRangeStart = 0
-            historyTopApps = []
+
+        if synchronous {
+            historyStore.flush(force: true)
+            let now = Date()
+            let series = historyStore.series(range, points: points, now: now)
+            historySeries = series
+            historySnapshotAt = now.timeIntervalSince1970
+            guard let start = series.first?.time else {
+                historyRangeStart = 0
+                historyTopApps = []
+                return
+            }
+            historyRangeStart = start
+            historyTopApps = historyStore.topApps(range, since: start, now: now)
             return
         }
-        historyRangeStart = start
-        historyTopApps = historyStore.topApps(range, since: start)
+
+        historyStore.loadSnapshotAsync(range, points: points) { [weak self] series, topApps, snapshotAt in
+            Task { @MainActor [weak self] in
+                guard let self, !self.demoLoaded, self.historyLoadGen == gen else { return }
+                self.historySeries = series
+                self.historySnapshotAt = snapshotAt
+                if let start = series.first?.time {
+                    self.historyRangeStart = start
+                    self.historyTopApps = topApps
+                } else {
+                    self.historyRangeStart = 0
+                    self.historyTopApps = []
+                }
+            }
+        }
     }
 
     func togglePause() {
@@ -170,13 +202,15 @@ final class MonitorEngine: ObservableObject {
             start()
         } else {
             isPaused = true
+            pendingRestartWork?.cancel()
+            pendingRestartWork = nil
             // 清掉告警连续计数：暂停期间的计数残留会在恢复后第一拍凑满，
             // 弹出一个「暂停前就该弹」的旧告警。
             alertCenter.reset()
             watchdog?.invalidate()
             watchdog = nil
-            appChannel.stop()
-            netChannel.stop()
+            appChannel.stopAsync()
+            stopPhysicalTimer()
             systemLoad.stop()
             status = .paused
         }
@@ -190,14 +224,19 @@ final class MonitorEngine: ObservableObject {
         systemLoad.resetHistory()
     }
 
+    private func desiredAppScope() -> InterfaceScope {
+        if settings.physicalOnlyList {
+            return .physical
+        }
+        // 仅在系统代理开启时附加 loopback，避免直连/TUN 模式下把本机 IPC 记成 1:1 假流量
+        return isSystemProxyActive ? .externalWithLoopback : .external
+    }
+
     private func launchChannels() {
         currentInterval = settings.sampleInterval
         status = sampleCount == 0 ? .starting : .running
 
-        // 列表口径可以切到"只统计物理链路"：此时各行之和不含 VPN 加密副本，
-        // 但走隧道内的应用也会消失（它们的 socket 在 utun 上）。
-        // 默认 external 含 loopback（系统代理模式下应用流量的归属来源）+ 隧道客户端剔除。
-        let listScope: InterfaceScope = settings.physicalOnlyList ? .physical : .external
+        let listScope = desiredAppScope()
 
         appChannel.onBatch = { [weak self] delta, processCount in
             self?.applyApps(delta: delta, processCount: processCount)
@@ -207,14 +246,46 @@ final class MonitorEngine: ObservableObject {
         }
         appChannel.start(interval: currentInterval, scope: listScope)
 
-        netChannel.onBatch = { [weak self] delta, _ in
-            self?.applyNetwork(delta: delta)
+        startPhysicalTimer(interval: currentInterval)
+    }
+
+    private func startPhysicalTimer(interval: Int) {
+        stopPhysicalTimer()
+        guard !physicalProbeAbandoned else { return }
+        physicalProbe.reset()
+        // 立刻采一次建立基线，第一拍后即输出真实硬件速率
+        _ = physicalProbe.sample()
+        let timer = Timer(timeInterval: TimeInterval(max(1, interval)), repeats: true) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.samplePhysicalInterface()
+            }
         }
-        netChannel.onFailure = { _ in
-            // 物理通道失败不影响主流程：只是总量会退化为全接口合计，
-            // 由 checkHealth 里的连续失败计数负责降级。
+        RunLoop.main.add(timer, forMode: .common)
+        physicalTimer = timer
+    }
+
+    private func stopPhysicalTimer() {
+        physicalTimer?.invalidate()
+        physicalTimer = nil
+    }
+
+    private func samplePhysicalInterface() {
+        guard !isPaused else { return }
+        guard let delta = physicalProbe.sample() else {
+            physicalConsecutiveFailures += 1
+            if physicalConsecutiveFailures >= 5 {
+                abandonPhysicalProbe()
+            }
+            return
         }
-        netChannel.start(interval: currentInterval)
+        physicalConsecutiveFailures = 0
+        physicalSampleCount += 1
+        if !isUsingPhysicalTotal { isUsingPhysicalTotal = true }
+        guard !delta.isBaseline else { return }
+        updateTotals(down: delta.downPerSecond,
+                     up: delta.upPerSecond,
+                     deltaIn: delta.deltaIn,
+                     deltaOut: delta.deltaOut)
     }
 
     // MARK: - 采样入库
@@ -231,10 +302,11 @@ final class MonitorEngine: ObservableObject {
             identityByKey[identity.key] = identity
         }
 
-        // 仅在活动隧道存在时剔除已知转发型代理 / VPN 客户端，
-        // 避免无隧道时误杀客户端自身或同名工具的流量。
+        // 仅在非「仅物理网卡」模式下、且活动隧道或系统代理存在时剔除转发型代理 / VPN 客户端：
+        // 在 `.physical` 模式下物理网卡上的隧道流量只归属给客户端本身，继续剔除会让列表空白并漏记历史。
+        let filterTunnelClients = !settings.physicalOnlyList && (isTunnelActive || isSystemProxyActive)
         let candidates = delta.processes.filter { row in
-            guard isTunnelActive,
+            guard filterTunnelClients,
                   let key = keyByPID[row.pid],
                   let identity = identityByKey[key] else { return true }
             return !TunnelDetector.isTunnelClient(identity.displayName,
@@ -283,8 +355,8 @@ final class MonitorEngine: ObservableObject {
         peakRowTotal = built.map(\.total).max() ?? 0
         self.processCount = processCount
 
-        // 历史：按应用累计本周期增量，固定只写入 external 口径（避免切 physicalOnlyList 混采）
-        if let historyStore, appChannel.scope == .external {
+        // 历史：按应用累计本周期增量（无论是否开启仅物理网卡模式都持续落盘，避免静默停写）
+        if let historyStore {
             var entries: [HistoryStore.AppEntry] = []
             entries.reserveCapacity(merged.count)
             for total in merged where total.deltaIn > 0 || total.deltaOut > 0 {
@@ -326,15 +398,6 @@ final class MonitorEngine: ObservableObject {
         }
     }
 
-    private func applyNetwork(delta: BatchDelta) {
-        guard !isPaused else { return }
-        if !isUsingPhysicalTotal { isUsingPhysicalTotal = true }
-        updateTotals(down: delta.totalInPerSecond,
-                     up: delta.totalOutPerSecond,
-                     deltaIn: delta.totalInDelta,
-                     deltaOut: delta.totalOutDelta)
-    }
-
     private func updateTotals(down: Double, up: Double, deltaIn: UInt64, deltaOut: UInt64) {
         totalDown = down
         totalUp = up
@@ -345,7 +408,7 @@ final class MonitorEngine: ObservableObject {
         lastSampleAt = Date()
     }
 
-    // MARK: - VPN 状态
+    // MARK: - VPN 与系统代理状态
 
     private func refreshTunnelState(force: Bool = false) {
         let now = Date()
@@ -353,9 +416,22 @@ final class MonitorEngine: ObservableObject {
         lastTunnelCheck = now
 
         let names = TunnelDetector.activeTunnelNames()
-        guard names != tunnelNames else { return }
-        tunnelNames = names
-        isTunnelActive = !names.isEmpty
+        if names != tunnelNames {
+            tunnelNames = names
+            isTunnelActive = !names.isEmpty
+        }
+
+        let proxyActive = TunnelDetector.hasActiveSystemProxy()
+        if proxyActive != isSystemProxyActive {
+            isSystemProxyActive = proxyActive
+            // 非启动首次探测时，若代理状态改变且未锁死仅物理网卡，切换应用通道是否附带 loopback
+            if !force, !isPaused, !settings.physicalOnlyList {
+                let target = desiredAppScope()
+                if appChannel.scope != target {
+                    appChannel.restart(scope: target)
+                }
+            }
+        }
     }
 
     // MARK: - 故障自愈
@@ -365,6 +441,8 @@ final class MonitorEngine: ObservableObject {
             status = .failed(reason)
             watchdog?.invalidate()
             watchdog = nil
+            stopPhysicalTimer()
+            systemLoad.stop()
         }
     }
 
@@ -389,25 +467,13 @@ final class MonitorEngine: ObservableObject {
             lastAppRestartAt = now
             appChannel.restart()
         }
-
-        // 物理通道沉默或失败 → 重建；连续失败则放弃，总量退化为全接口合计
-        guard isUsingPhysicalTotal, !netChannelAbandoned else { return }
-        if (netChannel.isStalled || (!netChannel.isRunning && netChannel.consecutiveFailures > 0)),
-           now.timeIntervalSince(lastNetRestartAt) > 5 {
-            lastNetRestartAt = now
-            if netChannel.consecutiveFailures >= 5 || (netChannel.consecutiveFailures >= 2 && netChannel.failingDuration > 30) {
-                abandonNetChannel()
-            } else {
-                netChannel.restart()
-            }
-        }
     }
 
-    private func abandonNetChannel() {
-        netChannelAbandoned = true
+    private func abandonPhysicalProbe() {
+        physicalProbeAbandoned = true
         isUsingPhysicalTotal = false
-        netChannel.stop()
-        NSLog("NetScope: 物理接口通道不可用，总量退化为全接口合计（VPN 去重暂时关闭）")
+        stopPhysicalTimer()
+        NSLog("NetScope: 物理网卡硬件计数不可用，总量退化为应用通道合计")
     }
 
     /// 供无界面自检使用：等待若干个样本。
@@ -419,7 +485,7 @@ final class MonitorEngine: ObservableObject {
             // 诊断输出：批次到达时刻与双通道计数——「样本数不够」时先看这两条曲线
             if sampleCount != lastReported {
                 let t = String(format: "%.1f", Date().timeIntervalSince(startedAt))
-                print("  [样本] t=\(t)s count=\(sampleCount) appChannel=\(appChannel.sampleCount) netChannel=\(netChannel.sampleCount)")
+                print("  [样本] t=\(t)s count=\(sampleCount) appChannel=\(appChannel.sampleCount) physical=\(physicalSampleCount)")
                 lastReported = sampleCount
             }
             if sampleCount >= target { return true }
@@ -437,7 +503,7 @@ final class MonitorEngine: ObservableObject {
         watchdog?.invalidate()
         watchdog = nil
         appChannel.stop()
-        netChannel.stop()
+        stopPhysicalTimer()
         systemLoad.stop()
 
         var demo = RateHistory(capacity: history.capacity)
@@ -523,6 +589,7 @@ final class MonitorEngine: ObservableObject {
                                             bytesOut: UInt64(upRate * range.seconds))
         }
         historyRangeStart = historySeries.first?.time ?? 0
+        historySnapshotAt = now.timeIntervalSince1970
         // 排行 = 每应用平均速率 × 范围总秒数（Safari 24h 约 10 GB 的量级）
         let scale = range.seconds * TimeInterval(points)
         let demoApps: [(String, String, Double, Double)] = [
@@ -541,25 +608,33 @@ final class MonitorEngine: ObservableObject {
 
     // MARK: - 偏好联动
 
+    private func scheduleChannelRestart() {
+        pendingRestartWork?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            Task { @MainActor [weak self] in
+                guard let self, !self.isPaused else { return }
+                let interval = self.settings.sampleInterval
+                let scope = self.desiredAppScope()
+                self.currentInterval = interval
+                self.appChannel.restart(interval: interval, scope: scope)
+                if !self.physicalProbeAbandoned {
+                    self.startPhysicalTimer(interval: interval)
+                }
+                self.systemLoad.start(interval: interval)
+            }
+        }
+        pendingRestartWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.2, execute: work)
+    }
+
     private func observeSettings() {
         settings.$sampleInterval
             .dropFirst()
             .removeDuplicates()
-            .sink { [weak self] newValue in
+            .sink { [weak self] _ in
                 Task { @MainActor [weak self] in
                     guard let self, !self.isPaused else { return }
-                    self.currentInterval = newValue
-                    // 延迟一拍再重启：重建 nettop 要 kill + usleep(80ms) × 2 条通道，
-                    // 在 segmented picker 的 action 里同步做会把主线程卡在这一帧，
-                    // 实测就是「点刷新间隔就闪退」的触发条件。
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { [weak self] in
-                        guard let self, !self.isPaused else { return }
-                        self.appChannel.restart(interval: newValue)
-                        if !self.netChannelAbandoned {
-                            self.netChannel.restart(interval: newValue)
-                        }
-                        self.systemLoad.start(interval: newValue)
-                    }
+                    self.scheduleChannelRestart()
                 }
             }
             .store(in: &cancellables)
@@ -578,14 +653,10 @@ final class MonitorEngine: ObservableObject {
         settings.$physicalOnlyList
             .dropFirst()
             .removeDuplicates()
-            .sink { [weak self] physicalOnly in
+            .sink { [weak self] _ in
                 Task { @MainActor [weak self] in
                     guard let self, !self.isPaused else { return }
-                    // 同「刷新间隔」：换 scope 也要重建 nettop，不能在控件 action 里同步做
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { [weak self] in
-                        guard let self, !self.isPaused else { return }
-                        self.appChannel.restart(scope: physicalOnly ? .physical : .external)
-                    }
+                    self.scheduleChannelRestart()
                 }
             }
             .store(in: &cancellables)

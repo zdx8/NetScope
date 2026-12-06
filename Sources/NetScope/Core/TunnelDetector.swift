@@ -1,5 +1,6 @@
 import Foundation
 import Darwin
+import CFNetwork
 
 /// 判断系统当前是否处于「TUN 型 VPN」状态，以及某个进程是不是 VPN 客户端。
 ///
@@ -54,6 +55,8 @@ enum TunnelDetector {
 
             let name = String(cString: current.pointee.ifa_name)
             guard name.hasPrefix("utun") else { continue }
+            let flags = Int32(current.pointee.ifa_flags)
+            guard (flags & IFF_UP) != 0, (flags & IFF_RUNNING) != 0 else { continue }
             guard let address = current.pointee.ifa_addr else { continue }
             guard address.pointee.sa_family == UInt8(AF_INET) else { continue }
 
@@ -67,6 +70,28 @@ enum TunnelDetector {
 
     static func hasActiveTunnel() -> Bool {
         !activeTunnelNames().isEmpty
+    }
+
+    /// 系统是否启用了 HTTP / HTTPS / SOCKS / PAC 系统代理。
+    /// 仅在系统代理开启时，应用流量才需要经 `127.0.0.1` 回环转发到本机代理端口；
+    /// TUN 模式或直连模式下无需采集 `loopback`，否则本机 IPC 会产生大量 1:1 对称假流量。
+    static func hasActiveSystemProxy() -> Bool {
+        guard let unmanaged = CFNetworkCopySystemProxySettings(),
+              let settings = unmanaged.takeRetainedValue() as? [String: Any] else {
+            return false
+        }
+        let flagKeys = [
+            kCFNetworkProxiesHTTPEnable as String,
+            kCFNetworkProxiesHTTPSEnable as String,
+            kCFNetworkProxiesSOCKSEnable as String,
+            kCFNetworkProxiesProxyAutoConfigEnable as String
+        ]
+        for key in flagKeys {
+            if let value = settings[key] as? NSNumber, value.intValue != 0 {
+                return true
+            }
+        }
+        return false
     }
 
     /// 进程是否属于已知 VPN 客户端（优先匹配 bundleIdentifier，回退精确进程名及无歧义厂商名匹配）。

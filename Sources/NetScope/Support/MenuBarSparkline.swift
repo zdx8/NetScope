@@ -27,7 +27,9 @@ enum MenuBarSparkline {
             let inset: CGFloat = 1.5
             let usableWidth = rect.width - inset * 2
             let usableHeight = rect.height - inset * 2 - 1.5
-            let peak = max(history.peak, 1024)
+            // 仅按当前可见 40 点的下行峰值归一化，避免被窗口外旧尖峰或高上行压扁
+            let visibleDownPeak = points.reduce(0.0) { Swift.max($0, $1.down) }
+            let peak = max(visibleDownPeak, 1024)
 
             func position(_ index: Int, _ value: Double) -> NSPoint {
                 let ratio = min(max(value / peak, 0), 1)

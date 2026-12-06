@@ -31,14 +31,11 @@ enum OrphanReaper {
             guard result == structSize else { continue }
             guard info.pbi_ppid == 1 else { continue }
 
-            // pbi_name 是 2 * MAXCOMLEN（32 字节）的 C 字符数组；为空时退回 pbi_comm
-            var name = withUnsafePointer(to: &info.pbi_name) { pointer in
-                pointer.withMemoryRebound(to: CChar.self, capacity: 32) { String(cString: $0) }
-            }
+            // pbi_name 是 2 * MAXCOMLEN（32 字节），pbi_comm 是 MAXCOMLEN（16 字节）；
+            // 必须按各自实际字节宽界定长度，避免越界重绑定或无 NUL 终止时越界读取相邻成员。
+            var name = cStringField(info.pbi_name)
             if name.isEmpty {
-                name = withUnsafePointer(to: &info.pbi_comm) { pointer in
-                    pointer.withMemoryRebound(to: CChar.self, capacity: 32) { String(cString: $0) }
-                }
+                name = cStringField(info.pbi_comm)
             }
             guard name == "nettop" else { continue }
 
@@ -47,5 +44,12 @@ enum OrphanReaper {
             }
         }
         return reaped
+    }
+
+    private static func cStringField<T>(_ tuple: T) -> String {
+        withUnsafeBytes(of: tuple) { raw in
+            let len = raw.firstIndex(of: 0) ?? raw.count
+            return String(decoding: raw[0..<len], as: UTF8.self)
+        }
     }
 }

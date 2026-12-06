@@ -3,7 +3,6 @@ import SwiftUI
 /// 「网络」主视图：紧凑双速率 KPI 条 + 交互式流量统计卡 + 应用流量排行列表。
 struct NetworkTab: View {
     @ObservedObject var engine: MonitorEngine
-    @ObservedObject var settings: Settings
     @ObservedObject var router: PanelRouter
 
     var body: some View {

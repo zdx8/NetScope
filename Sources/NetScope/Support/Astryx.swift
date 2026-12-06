@@ -229,7 +229,7 @@ struct AxGhostButtonStyle: ButtonStyle {
                 .padding(.vertical, compact ? 5 : 6)
                 .background(
                     RoundedRectangle(cornerRadius: Ax.radiusElement, style: .continuous)
-                        .fill(configuration.isPressed ? Theme.hover.opacity(1.6)
+                        .fill(configuration.isPressed ? Theme.border
                                                       : (hovering ? Theme.hover : .clear))
                 )
                 .contentShape(Rectangle())

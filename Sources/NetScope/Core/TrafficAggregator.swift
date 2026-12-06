@@ -57,7 +57,8 @@ public struct TrafficAggregator {
     public mutating func ingest(_ batch: [RawCounters], at timestamp: TimeInterval) -> BatchDelta {
         let globalInterval: Double
         if let last = lastBatchTime {
-            globalInterval = max(timestamp - last, 0.001)
+            // 下限 0.1s：防止异常背靠背批把 1–2 秒流量除以几毫秒算出离谱毛刺
+            globalInterval = max(timestamp - last, 0.1)
         } else {
             globalInterval = 1.0
         }
@@ -68,6 +69,8 @@ public struct TrafficAggregator {
         deltas.reserveCapacity(batch.count)
         var sumIn: UInt64 = 0
         var sumOut: UInt64 = 0
+        var sumRateIn: Double = 0
+        var sumRateOut: Double = 0
 
         for row in batch {
             if let base = baselines[row.pid],
@@ -76,14 +79,18 @@ public struct TrafficAggregator {
                timestamp - base.lastSeen <= baselineTTL {
                 let dIn = row.bytesIn - base.inBytes
                 let dOut = row.bytesOut - base.outBytes
-                let elapsed = max(timestamp - base.lastSeen, 0.05)
+                let elapsed = max(timestamp - base.lastSeen, 0.1)
+                let downRate = Double(dIn) / elapsed
+                let upRate = Double(dOut) / elapsed
                 sumIn += dIn
                 sumOut += dOut
+                sumRateIn += downRate
+                sumRateOut += upRate
                 deltas.append(ProcessDelta(
                     pid: row.pid,
                     rawName: row.rawName,
-                    downPerSecond: Double(dIn) / elapsed,
-                    upPerSecond: Double(dOut) / elapsed,
+                    downPerSecond: downRate,
+                    upPerSecond: upRate,
                     totalIn: row.bytesIn,
                     totalOut: row.bytesOut,
                     deltaIn: dIn,
@@ -127,8 +134,9 @@ public struct TrafficAggregator {
         return BatchDelta(
             processes: deltas,
             interval: globalInterval,
-            totalInPerSecond: Double(sumIn) / globalInterval,
-            totalOutPerSecond: Double(sumOut) / globalInterval,
+            // 累加已按各自 elapsed 摊平的单进程速率，避免消失重现进程拉爆全局瞬时速率
+            totalInPerSecond: sumRateIn,
+            totalOutPerSecond: sumRateOut,
             totalInDelta: sumIn,
             totalOutDelta: sumOut
         )

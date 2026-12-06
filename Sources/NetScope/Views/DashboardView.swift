@@ -6,20 +6,10 @@ struct DashboardView: View {
     @ObservedObject var settings: Settings
     @ObservedObject var router: PanelRouter
 
-    @State private var showSettings: Bool
-
-    init(engine: MonitorEngine, settings: Settings, router: PanelRouter,
-         showSettingsInitially: Bool = false) {
-        _engine = ObservedObject(wrappedValue: engine)
-        _settings = ObservedObject(wrappedValue: settings)
-        _router = ObservedObject(wrappedValue: router)
-        _showSettings = State(initialValue: showSettingsInitially)
-    }
-
     var body: some View {
         VStack(spacing: 0) {
             headerBar
-            if showSettings {
+            if router.showSettings {
                 SettingsView(settings: settings)
             } else {
                 switch router.tab {
@@ -28,7 +18,7 @@ struct DashboardView: View {
                                  sort: $router.sort,
                                  onClose: { row in engine.systemLoad.close(row) })
                 case .network:
-                    NetworkTab(engine: engine, settings: settings, router: router)
+                    NetworkTab(engine: engine, router: router)
                 }
             }
             footer
@@ -41,7 +31,7 @@ struct DashboardView: View {
 
     private var headerBar: some View {
         HStack(spacing: Ax.s2) {
-            if showSettings {
+            if router.showSettings {
                 settingsHeader
             } else {
                 monitorHeader
@@ -81,7 +71,7 @@ struct DashboardView: View {
         Group {
             Button {
                 withAnimation(.easeInOut(duration: 0.16)) {
-                    showSettings = false
+                    router.showSettings = false
                 }
             } label: {
                 HStack(spacing: 4) {
@@ -128,7 +118,7 @@ struct DashboardView: View {
 
     private var footer: some View {
         HStack(spacing: Ax.s1) {
-            if showSettings {
+            if router.showSettings {
                 Text("NetScope · 本地实时监控")
                     .font(AxFont.caption)
                     .foregroundStyle(Theme.textTertiary)
@@ -137,7 +127,7 @@ struct DashboardView: View {
                 Spacer(minLength: 0)
 
                 Button("完成") {
-                    withAnimation(.easeInOut(duration: 0.16)) { showSettings = false }
+                    withAnimation(.easeInOut(duration: 0.16)) { router.showSettings = false }
                 }
                 .buttonStyle(AxGhostButtonStyle(tint: Theme.textPrimary, compact: true))
             } else {
@@ -162,7 +152,7 @@ struct DashboardView: View {
                 Spacer(minLength: 0)
 
                 Button {
-                    withAnimation(.easeInOut(duration: 0.16)) { showSettings.toggle() }
+                    withAnimation(.easeInOut(duration: 0.16)) { router.showSettings.toggle() }
                 } label: {
                     Image(systemName: "slider.horizontal.3")
                         .font(.system(size: 11))

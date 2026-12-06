@@ -67,8 +67,8 @@ final class ProcessDirectory {
             }
         }
 
-        // 缓存上限：长时间运行会累积大量已退出 pid
-        if identityCache.count > 600 { identityCache.removeAll(keepingCapacity: true) }
+        // 缓存上限：留足余量（现代 macOS 常驻 600–1000 进程），避免每拍触发全清雪崩；日常由 prune 清理已退出 pid
+        if identityCache.count > 2048 { identityCache.removeAll(keepingCapacity: true) }
         identityCache[pid] = identity
         return identity
     }

@@ -3,26 +3,24 @@ import Darwin
 
 /// nettop 的 `-t` 接口筛选范围。
 ///
-/// 这两个范围是本工具做 VPN 去重的基础：
-/// - `external` 是所有非 loopback 接口加上 loopback，包含 `utun*` 隧道。走 VPN 的应用，
-///   其明文流量出现在隧道上 —— 这是**应用归属**的真实来源。回环必须采：系统代理模式下
-///   应用流量走 `127.0.0.1 → 代理端口`，接口归属是 loopback——不采回环的话，这批流量
-///   只剩代理客户端在物理网卡上的转发总和，应用榜就全记到代理头上（1.3.x 反馈：流量
-///   都显示在 FlClash）。回环上的本机 IPC（XPC、本地服务等）会一并计入，量级远小于
-///   外网流量，视为应用流量口径的一部分。
-/// - `physical` 只有 `wifi` / `wired`（即 en*）。VPN 客户端把隧道内的明文再加密后
-///   送到物理链路，所以只有它反映**网卡真实跑了多少字节**。
-///
-/// 两者相加会得到近似两倍的数字，这正是「走 VPN 时总量偏高」的根因。
+/// - `external`：所有已定义非 loopback 接口 + `undefined`（macOS `nettop` 把 `utun*` 隧道接口
+///   归入 `undefined` 而非 `external`）。不默认含 `loopback`，避免本机 Electron / Language Server
+///   的 `127.0.0.1` IPC 产生大量 1:1 对称假流量。
+/// - `externalWithLoopback`：在 `external` 基础上叠加 `loopback`。仅在检测到系统代理开启时使用，
+///   此时应用经 `127.0.0.1 → 代理端口` 转发，需要回环才能把流量归属到原应用。
+/// - `physical`：只有 `wifi` / `wired`（即 `en*`），只看物理链路上的进程流量。
 public enum InterfaceScope: String, Sendable {
     case external
+    case externalWithLoopback
     case physical
 
     var nettopArguments: [String] {
         switch self {
         case .external:
-            // nettop 的 -t 可叠加（手册：Multiple interface types, additive）
-            return ["-t", "external", "-t", "loopback"]
+            // nettop 的 -t 可叠加：external 不含 utun*，必须叠加 undefined 才能采到 TUN 隧道内的应用流量
+            return ["-t", "external", "-t", "undefined"]
+        case .externalWithLoopback:
+            return ["-t", "external", "-t", "undefined", "-t", "loopback"]
         case .physical:
             return ["-t", "wifi", "-t", "wired"]
         }
@@ -57,52 +55,80 @@ public final class NettopPTY {
     }
 
     private let ioQueue = DispatchQueue(label: "com.netscope.nettop.io", qos: .utility)
+    private let stateLock = NSLock()
     private var masterFD: Int32 = -1
     private var childPID: pid_t = 0
     private var readSource: DispatchSourceRead?
     private var buffer = Data()
     private var currentBatch: [RawCounters] = []
 
-    private var onBatch: (([RawCounters]) -> Void)?
+    private var onBatch: (([RawCounters], TimeInterval) -> Void)?
     private var onFailure: ((String) -> Void)?
 
-    public private(set) var isRunning = false
-    public private(set) var batchCount = 0
-    private var startedAt: Date?
+    private var _isRunning = false
+    private var _batchCount = 0
+    private var _lastActivityUptime: TimeInterval?
+
+    public var isRunning: Bool {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return _isRunning
+    }
+
+    public var batchCount: Int {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return _batchCount
+    }
+
     private var currentInterval: Int = 1
-    private var batchOpenedAt: Date?
+    private var batchOpenedUptime: TimeInterval?
 
     public init() {}
 
     /// - Parameters:
     ///   - interval: nettop 的采样间隔（秒）。nettop 的 `-s` 只接受整数，最小 1。
-    ///   - onBatch: 每收到一整批样本回调一次（在内部串行队列上，调用方自行切线程）。
+    ///   - onBatch: 每收到一整批样本回调一次（附带 ioQueue 收到该批的采样时间戳，调用方自行切线程）。
     ///   - onFailure: 子进程异常结束时回调，参数是可直接展示的原因描述。
     public func start(interval: Int = 1,
                       scope: InterfaceScope = .external,
-                      onBatch: @escaping ([RawCounters]) -> Void,
+                      onBatch: @escaping ([RawCounters], TimeInterval) -> Void,
                       onFailure: @escaping (String) -> Void) {
-        stop()
         ioQueue.async { [weak self] in
             guard let self else { return }
+            self.teardownLocked()
             self.onBatch = onBatch
             self.onFailure = onFailure
-            self.batchCount = 0
+            self.stateLock.lock()
+            self._batchCount = 0
+            self.stateLock.unlock()
             self.currentInterval = max(1, min(interval, 10))
-            self.batchOpenedAt = nil
+            self.batchOpenedUptime = nil
             self.buffer.removeAll(keepingCapacity: true)
             self.currentBatch.removeAll(keepingCapacity: true)
             do {
                 try self.spawnLocked(interval: self.currentInterval, scope: scope)
                 self.installReadSourceLocked()
-                self.isRunning = true
-                self.startedAt = Date()
+                self.stateLock.lock()
+                self._isRunning = true
+                self._lastActivityUptime = ProcessInfo.processInfo.systemUptime
+                self.stateLock.unlock()
             } catch {
                 let message = (error as? Failure)?.description ?? "\(error)"
-                self.isRunning = false
+                self.stateLock.lock()
+                self._isRunning = false
+                self.stateLock.unlock()
                 DispatchQueue.main.async { onFailure(message) }
             }
         }
+    }
+
+    /// 兼容旧回调签名的便捷重载（忽略时间戳）。
+    public func start(interval: Int = 1,
+                      scope: InterfaceScope = .external,
+                      onBatch: @escaping ([RawCounters]) -> Void,
+                      onFailure: @escaping (String) -> Void) {
+        start(interval: interval, scope: scope, onBatch: { batch, _ in onBatch(batch) }, onFailure: onFailure)
     }
 
     public func stop() {
@@ -111,10 +137,20 @@ public final class NettopPTY {
         }
     }
 
-    /// 距离上次收到样本的秒数；用于 watchdog 判定采样是否卡死。
+    /// 异步停止子进程（不阻塞主线程的 80ms kill+waitpid）。
+    public func stopAsync() {
+        ioQueue.async { [weak self] in
+            self?.teardownLocked()
+        }
+    }
+
+    /// 距离上次收到样本的秒数（单调时钟）；用于 watchdog 判定采样是否卡死。
     public var secondsSinceLastBatch: TimeInterval {
-        guard let startedAt else { return 0 }
-        return Date().timeIntervalSince(startedAt)
+        stateLock.lock()
+        let last = _lastActivityUptime
+        stateLock.unlock()
+        guard let last else { return 0 }
+        return max(0, ProcessInfo.processInfo.systemUptime - last)
     }
 
     // MARK: - 内部实现
@@ -125,6 +161,9 @@ public final class NettopPTY {
         guard openpty(&master, &slave, nil, nil, nil) == 0 else {
             throw Failure.ptyUnavailable(errno)
         }
+        // 给 master / slave 设置 FD_CLOEXEC，防止子进程继承 pty master 导致父进程崩溃后无法触发 SIGHUP
+        _ = fcntl(master, F_SETFD, FD_CLOEXEC)
+        _ = fcntl(slave, F_SETFD, FD_CLOEXEC)
 
         // 关掉输出后处理与回显：否则换行会被改写成 \r\n，且 nettop 的提示会回显到流里
         var attributes = termios()
@@ -144,8 +183,8 @@ public final class NettopPTY {
         var spawnAttributes: posix_spawnattr_t?
         posix_spawnattr_init(&spawnAttributes)
         defer { posix_spawnattr_destroy(&spawnAttributes) }
-        // 独立会话：nettop 不会因为我们自己的控制终端收到信号而被打断
-        posix_spawnattr_setflags(&spawnAttributes, Int16(POSIX_SPAWN_SETSID))
+        // 独立会话 + 默认关闭所有未显式 dup2 的父进程 FD（防止子进程继承单实例文件锁、SQLite FD、pty master）
+        posix_spawnattr_setflags(&spawnAttributes, Int16(POSIX_SPAWN_SETSID | POSIX_SPAWN_CLOEXEC_DEFAULT))
 
         var arguments = [
             "/usr/bin/nettop",
@@ -212,11 +251,16 @@ public final class NettopPTY {
     private func flushCurrentBatchLocked() {
         guard !currentBatch.isEmpty else { return }
         let batch = currentBatch
+        // 用本批首行到达 ioQueue 时的单调时钟作为采样时刻，避免墙钟回拨或主线程调度延迟扭曲间隔
+        let nowUptime = ProcessInfo.processInfo.systemUptime
+        let timestamp = batchOpenedUptime ?? nowUptime
         currentBatch.removeAll(keepingCapacity: true)
-        batchOpenedAt = nil
-        batchCount += 1
-        startedAt = Date()
-        onBatch?(batch)
+        batchOpenedUptime = nil
+        stateLock.lock()
+        _batchCount += 1
+        _lastActivityUptime = nowUptime
+        stateLock.unlock()
+        onBatch?(batch, timestamp)
     }
 
     private func consumeLocked(_ line: String) {
@@ -226,13 +270,14 @@ public final class NettopPTY {
             return
         }
         if let row = NettopCSV.parse(line) {
+            let nowUptime = ProcessInfo.processInfo.systemUptime
             if currentBatch.isEmpty {
-                batchOpenedAt = Date()
+                batchOpenedUptime = nowUptime
             }
             currentBatch.append(row)
             // 兜底：若系统版本变化导致表头漏识别，超过 2 个采样周期时按超时切批
-            if let opened = batchOpenedAt,
-               Date().timeIntervalSince(opened) > Double(max(currentInterval * 2, 4)) {
+            if let opened = batchOpenedUptime,
+               nowUptime - opened > Double(max(currentInterval * 2, 4)) {
                 flushCurrentBatchLocked()
             }
         }
@@ -269,8 +314,10 @@ public final class NettopPTY {
             }
             childPID = 0
         }
-        isRunning = false
-        batchOpenedAt = nil
+        stateLock.lock()
+        _isRunning = false
+        stateLock.unlock()
+        batchOpenedUptime = nil
         currentBatch.removeAll(keepingCapacity: true)
         buffer.removeAll(keepingCapacity: true)
     }

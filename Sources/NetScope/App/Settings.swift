@@ -140,9 +140,14 @@ final class Settings: ObservableObject {
                 }
             } catch {
                 NSLog("NetScope: 设置开机启动失败 — \(error.localizedDescription)")
-                isSyncingLoginItem = true
-                launchAtLogin = loginItemEnabled
-                isSyncingLoginItem = false
+                let actual = loginItemEnabled
+                // 异步回滚，避免在 SwiftUI 视图更新的 didSet 同步阶段二次触发 @Published
+                DispatchQueue.main.async { [weak self] in
+                    guard let self else { return }
+                    self.isSyncingLoginItem = true
+                    self.launchAtLogin = actual
+                    self.isSyncingLoginItem = false
+                }
             }
         }
     }

@@ -15,7 +15,8 @@ final class AlertCenter {
         let rate: Double
     }
 
-    private var isAuthorized = false
+    private let authLock = NSLock()
+    private var _isAuthorized = false
     private var hasRequested = false
     private var consecutiveHits: [String: Int] = [:]
     private var lastAlertAt: [String: Date] = [:]
@@ -27,7 +28,17 @@ final class AlertCenter {
     /// 也方便在日志里留痕。
     var onAlert: ((_ name: String, _ rate: Double) -> Void)?
 
-    var authorizationGranted: Bool { isAuthorized }
+    var authorizationGranted: Bool {
+        authLock.lock()
+        defer { authLock.unlock() }
+        return _isAuthorized
+    }
+
+    private func setAuthorized(_ value: Bool) {
+        authLock.lock()
+        _isAuthorized = value
+        authLock.unlock()
+    }
 
     /// 裸可执行文件（`swift build` 产物直接跑）没有 bundle，调用
     /// `UNUserNotificationCenter.current()` 会直接抛异常。所有 UN 入口先过这一关。
@@ -39,7 +50,7 @@ final class AlertCenter {
         guard !hasRequested, notificationsSupported else { return }
         hasRequested = true
         UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound]) { [weak self] granted, error in
-            self?.isAuthorized = granted
+            self?.setAuthorized(granted)
             if let error {
                 NSLog("NetScope: 通知授权失败 — \(error.localizedDescription)")
             }
@@ -84,8 +95,10 @@ final class AlertCenter {
     @discardableResult
     private func post(name: String, rate: Double, threshold: Double) -> Bool {
         onAlert?(name, rate)
-        guard notificationsSupported else { return true }
-        guard isAuthorized else { return false }
+        guard notificationsSupported, authorizationGranted else {
+            // 即使未获通知权限，本次告警事件已触发（含 onAlert 回调），仍应计入冷却避免每秒刷屏
+            return true
+        }
         let content = UNMutableNotificationContent()
         content.title = "\(name) 正在占用带宽"
         content.body = "持续超过 \(ByteFormat.rate(threshold))，当前 \(ByteFormat.rate(rate))"

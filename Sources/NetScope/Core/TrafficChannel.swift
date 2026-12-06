@@ -14,6 +14,8 @@ final class TrafficChannel {
     private let sampler = NettopPTY()
     private var aggregator = TrafficAggregator()
     private var lastBatchAt: Date?
+    /// 会话代次：每次 start/stop/restart 递增，拦截旧会话异步滞留回主线程的回调。
+    private var generation: UInt64 = 0
 
     private(set) var consecutiveFailures = 0
     private(set) var firstFailureAt: Date?
@@ -38,30 +40,41 @@ final class TrafficChannel {
             sampleCount = 0
         }
         self.interval = interval
+        generation &+= 1
+        let activeGeneration = generation
+        consecutiveFailures = 0
+        firstFailureAt = nil
         isRunning = true
         lastBatchAt = Date()
-        sampler.start(interval: interval, scope: scope) { [weak self] batch in
+        sampler.start(interval: interval, scope: scope) { [weak self] batch, timestamp in
             Task { @MainActor [weak self] in
-                self?.handle(batch)
+                guard let self, self.generation == activeGeneration else { return }
+                self.handle(batch, at: timestamp)
             }
         } onFailure: { [weak self] reason in
             Task { @MainActor [weak self] in
-                self?.handleFailure(reason)
+                guard let self, self.generation == activeGeneration else { return }
+                self.handleFailure(reason)
             }
         }
     }
 
     func stop() {
+        generation &+= 1
         sampler.stop()
         isRunning = false
     }
 
+    /// 异步停止当前子进程（不阻塞调用线程的 80ms kill+waitpid），供暂停等非阻塞路径使用。
+    func stopAsync() {
+        generation &+= 1
+        isRunning = false
+        sampler.stopAsync()
+    }
+
     /// 重启通道；可同时换采样间隔与接口范围。
-    ///
-    /// 换间隔必须重建 nettop（`-s` 是启动参数），而重建会同步 kill + usleep 80ms，
-    /// 所以调用方不要在 UI 事件处理中直接调用 —— 走 `DispatchQueue.main.asyncAfter`。
+    /// 底层 `NettopPTY.start` 会在 `ioQueue` 上异步 teardown 旧子进程并重建，不阻塞主线程。
     func restart(interval newInterval: Int? = nil, scope newScope: InterfaceScope? = nil) {
-        sampler.stop()
         if let newScope, newScope != scope {
             scope = newScope
             aggregator = TrafficAggregator()
@@ -86,7 +99,7 @@ final class TrafficChannel {
         return Date().timeIntervalSince(firstFailureAt)
     }
 
-    private func handle(_ batch: [RawCounters]) {
+    private func handle(_ batch: [RawCounters], at timestamp: TimeInterval) {
         lastBatchAt = Date()
         consecutiveFailures = 0
         firstFailureAt = nil
@@ -94,7 +107,7 @@ final class TrafficChannel {
         lastProcessCount = batch.count
         // 不重置 aggregator：nettop 重启后进程累计值仍来自系统，旧基准依然有效，
         // 重置反而会把重启期间产生的流量丢掉。
-        let result = aggregator.ingest(batch, at: Date().timeIntervalSince1970)
+        let result = aggregator.ingest(batch, at: timestamp)
         onBatch?(result, batch.count)
     }
 

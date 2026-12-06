@@ -77,6 +77,21 @@ do {
 
     buffer = Data()
     expect(NettopCSV.splitLines(&buffer).isEmpty, "空缓冲返回空")
+
+    // 回归：Data 自切片必须压实，防止 startIndex 无限增长引发常驻内存泄漏
+    var streamBuf = Data()
+    for _ in 0..<200 {
+        streamBuf.append(Data("line1\nline2\n".utf8))
+        _ = NettopCSV.splitLines(&streamBuf)
+    }
+    expect(streamBuf.isEmpty && streamBuf.startIndex == 0,
+           "splitLines 消费完后重置 startIndex（不泄漏堆内存）",
+           detail: "count=\(streamBuf.count) startIndex=\(streamBuf.startIndex)")
+    streamBuf.append(Data("head\ntail".utf8))
+    _ = NettopCSV.splitLines(&streamBuf)
+    expect(streamBuf.startIndex == 0 && String(data: streamBuf, encoding: .utf8) == "tail",
+           "splitLines 留尾时压实 startIndex 归零",
+           detail: "startIndex=\(streamBuf.startIndex)")
 }
 
 // MARK: - 差分
@@ -136,7 +151,9 @@ do {
     let flaky = backAgain.processes.first { $0.pid == 700 }
     expect(flaky?.isBaseline == false, "消失后重现仍按既有基准差分")
     expect(flaky?.deltaIn == 5_000, "消失期间的流量不丢失", detail: "\(String(describing: flaky?.deltaIn))")
-    expect((flaky?.downPerSecond ?? 0) <= 2_500 + 1, "按真实 2 秒时间差摊平", detail: "\(String(describing: flaky?.downPerSecond))")
+    expect(abs((flaky?.downPerSecond ?? 0) - 5_000.0 / 3.0) <= 1, "按真实 3 秒时间差摊平", detail: "\(String(describing: flaky?.downPerSecond))")
+    expect(abs(backAgain.totalInPerSecond - 5_000.0 / 3.0) <= 1, "全局总速率同样按进程 elapsed 摊平（不被拉爆）",
+           detail: "\(backAgain.totalInPerSecond)")
 
     // 超过 TTL 的基准应被清理
     var agg4 = TrafficAggregator()
@@ -187,6 +204,10 @@ do {
     expect(ByteFormat.compact(1_200_000) == "1.2M", "菜单栏紧凑格式", detail: ByteFormat.compact(1_200_000))
     expect(ByteFormat.compact(860_000) == "860K", "紧凑格式 K 档", detail: ByteFormat.compact(860_000))
     expect(ByteFormat.compact(0) == "0B", "紧凑格式 0", detail: ByteFormat.compact(0))
+    expect(ByteFormat.rate(999.6) == "1.00 KB/s", "rate 进位不输出 1000 B/s", detail: ByteFormat.rate(999.6))
+    expect(ByteFormat.rate(999_600) == "1.00 MB/s", "rate 进位不输出 1000 KB/s", detail: ByteFormat.rate(999_600))
+    expect(ByteFormat.compact(999_600) == "1.0M", "compact 进位不输出 1000K", detail: ByteFormat.compact(999_600))
+    expect(ByteFormat.compact(9_960) == "10K", "compact 进位不输出 10.0K", detail: ByteFormat.compact(9_960))
     // H1: NaN / Inf 防御
     expect(ByteFormat.compact(.nan) == "—", "compact NaN 安全返回占位")
     expect(ByteFormat.compact(.infinity) == "—", "compact +Inf 安全返回占位")
@@ -220,13 +241,35 @@ do {
     print("    当前活动隧道：\(tunnels.isEmpty ? "无" : tunnels.joined(separator: ", "))")
 }
 
-section("9. 接口范围参数")
+section("9. 接口范围参数与物理网卡硬件计数")
 do {
-    // 1.3.x 反馈「流量都记到 FlClash」后，external 补采 loopback：系统代理模式下
-    // 应用流量走 127.0.0.1→代理端口，接口归属是 loopback，不采就只剩代理的转发总和
-    expect(InterfaceScope.external.nettopArguments == ["-t", "external", "-t", "loopback"],
-           "external 传 -t external + loopback")
+    expect(InterfaceScope.external.nettopArguments == ["-t", "external", "-t", "undefined"],
+           "external 传 -t external + undefined（覆盖 utun 隧道，不含 loopback）")
+    expect(InterfaceScope.externalWithLoopback.nettopArguments == ["-t", "external", "-t", "undefined", "-t", "loopback"],
+           "externalWithLoopback 传 -t external + undefined + loopback（系统代理模式）")
     expect(InterfaceScope.physical.nettopArguments == ["-t", "wifi", "-t", "wired"], "physical 只传 wifi + wired")
+
+    // PhysicalInterfaceProbe 离线差分与边界测试
+    var probe = PhysicalInterfaceProbe()
+    let base = probe.ingest(["en0": .init(inBytes: 10_000, outBytes: 2_000)], at: 100.0)
+    expect(base.isBaseline && base.deltaIn == 0 && base.deltaOut == 0, "物理网卡首拍为基线且增量为 0")
+
+    let d1 = probe.ingest([
+        "en0": .init(inBytes: 14_000, outBytes: 3_000),
+        "en5": .init(inBytes: 99_999, outBytes: 88_888) // 新插入网卡不应产生突发流量
+    ], at: 102.0)
+    expect(!d1.isBaseline && d1.deltaIn == 4_000 && d1.deltaOut == 1_000,
+           "物理网卡增量差分准确且新网卡不产生突发", detail: "in=\(d1.deltaIn) out=\(d1.deltaOut)")
+    expect(abs(d1.downPerSecond - 2_000) < 0.01 && abs(d1.upPerSecond - 500) < 0.01,
+           "物理网卡速率按真实间隔计算", detail: "down=\(d1.downPerSecond) up=\(d1.upPerSecond)")
+
+    let resetDelta = probe.ingest(["en0": .init(inBytes: 100, outBytes: 50)], at: 103.0)
+    expect(resetDelta.deltaIn == 0 && resetDelta.deltaOut == 0, "物理网卡计数回退不产生负值或溢出")
+
+    let liveSnap = PhysicalInterfaceProbe.readSnapshot()
+    expect(liveSnap != nil && !(liveSnap?.isEmpty ?? true),
+           "真实 sysctl(NET_RT_IFLIST2) 可读取 en* 64 位计数",
+           detail: "interfaces=\(liveSnap?.keys.sorted() ?? [])")
 }
 
 // MARK: - 历史持久化
@@ -320,6 +363,22 @@ do {
            "topApps 排序按 SUM 聚合值（跨桶累计 10000 压过单桶 9000）",
            detail: "累积王 total=\(ranked.first { $0.name == "累积王" }?.total ?? 0) "
                  + "单行王 total=\(ranked.first { $0.name == "单行王" }?.total ?? 0)")
+
+    // 回归：跨 30 分钟桶写入（同属一个 2 小时桶的 :00 与 :30），不能在 2 小时层生成错位桶
+    let twoHourBase = HistoryStore.bucketStart(for: Date(timeIntervalSince1970: bucket1), granularity: .twoHours)
+    store.record([.init(key: "/Applications/AlignApp.app", name: "对齐测试", bytesIn: 3_000, bytesOut: 1_000)],
+                 at: Date(timeIntervalSince1970: twoHourBase + 60))
+    store.record([.init(key: "/Applications/AlignApp.app", name: "对齐测试", bytesIn: 4_000, bytesOut: 2_000)],
+                 at: Date(timeIntervalSince1970: twoHourBase + 1_860)) // +31 分钟（落在第二个 30 分钟桶）
+    store.record([.init(key: "/Applications/AlignApp.app", name: "对齐测试", bytesIn: 5_000, bytesOut: 3_000)],
+                 at: Date(timeIntervalSince1970: twoHourBase + 3_660)) // +61 分钟（落在第三个 30 分钟桶）
+    store.flush(force: true)
+
+    let alignTop2h = store.topApps(.twoHours, since: twoHourBase, now: Date(timeIntervalSince1970: twoHourBase + 3_700))
+        .first { $0.name == "对齐测试" }
+    expect(alignTop2h?.bytesIn == 12_000 && alignTop2h?.bytesOut == 6_000,
+           "2 小时层跨 30 分钟桶不重复汇总（topApps 与 series 口径严格一致）",
+           detail: "in=\(alignTop2h?.bytesIn ?? 0) out=\(alignTop2h?.bytesOut ?? 0)")
 
     // prune：超过保留期的桶删除，其余保留
     let ancient = Date(timeIntervalSince1970: bucket1 - 28 * 3_600)   // 28 小时前，超出 26h 保留期
@@ -532,7 +591,7 @@ do {
         // 因此允许重采样最多 3 次，取第一组真正增长的节拍来断言。
         var pair: (SystemLoadProbe.CPUTicks, SystemLoadProbe.CPUTicks)?
         var lastDetail = "未能取到第二次采样"
-        for attempt in 1...3 {
+        for _ in 1...3 {
             Thread.sleep(forTimeInterval: 0.3)
             guard let second = SystemLoadProbe.cpuTicks() else {
                 lastDetail = "第二次节拍采样不可用"

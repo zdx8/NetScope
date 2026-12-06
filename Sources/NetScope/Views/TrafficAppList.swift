@@ -57,6 +57,16 @@ struct TrafficAppList: View {
                     .foregroundStyle(Theme.textSecondary)
                 Button("重试") { engine.start() }
                     .buttonStyle(AxPrimaryButtonStyle())
+            } else if engine.status == .paused {
+                Image(systemName: "pause.circle")
+                    .font(.system(size: 16))
+                    .foregroundStyle(Theme.textTertiary)
+                Text("监控已暂停")
+                    .font(AxFont.supporting)
+                    .foregroundStyle(Theme.textSecondary)
+                Text("点击底部「继续」恢复采集")
+                    .font(AxFont.caption)
+                    .foregroundStyle(Theme.textTertiary)
             } else if engine.sampleCount == 0 {
                 ProgressView().controlSize(.small)
                 Text("正在采集…")
@@ -162,7 +172,27 @@ private struct HistoryAppRow: View {
     }
 
     private var icon: NSImage {
-        let image = NSWorkspace.shared.icon(forFile: entry.key)
-        return image.size.width > 0 ? image : NSWorkspace.shared.icon(for: .unixExecutable)
+        HistoryIconCache.icon(for: entry.key)
+    }
+}
+
+/// 历史应用行图标缓存：避免每秒重绘在主线程重复查磁盘图标，同时修复非路径 key 的兜底分支。
+@MainActor
+private enum HistoryIconCache {
+    private static var cache: [String: NSImage] = [:]
+    private static let fallback: NSImage = NSWorkspace.shared.icon(for: .unixExecutable)
+
+    static func icon(for key: String) -> NSImage {
+        if let cached = cache[key] { return cached }
+        let resolved: NSImage
+        if key.hasPrefix("/"), FileManager.default.fileExists(atPath: key) {
+            let image = NSWorkspace.shared.icon(forFile: key)
+            resolved = image.size.width > 0 ? image : fallback
+        } else {
+            resolved = fallback
+        }
+        if cache.count > 256 { cache.removeAll(keepingCapacity: true) }
+        cache[key] = resolved
+        return resolved
     }
 }

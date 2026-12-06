@@ -70,7 +70,7 @@ macOS 菜单栏常驻的**应用级网络流量监控**。SwiftUI 原生，约 1
   父桶会被反复重算，累加 UPSERT 会把旧值越加越大
 - **查询很轻**：周视图只扫 336 个 30 分钟桶、月视图只扫 360 个 2 小时桶，不碰原始层
 - 自检覆盖：桶对齐、同桶累加、跨桶独立、覆盖写不翻倍、series 补 0、topApps 排序与起点过滤、
-  超保留期清理（共 214 项断言的一部分）
+  超保留期清理（共 239 项断言的一部分）
 
 清空历史：
 
@@ -95,7 +95,7 @@ bash Scripts/build_app.sh            # 编译 → 生成图标 → 组装 .app �
 bash Scripts/build_app.sh --no-open  # 同上但不启动
 bash Scripts/build_app.sh --dmg      # 额外产出 DMG
 
-bash Scripts/selfcheck/run.sh        # 纯逻辑自检（214 项断言，含真实 pty 与 libproc 采样）
+bash Scripts/selfcheck/run.sh        # 纯逻辑自检（239 项断言，含真实 pty 与 libproc 采样）
 ```
 
 无界面自检与界面快照（不依赖屏幕录制 / 辅助功能权限）：
@@ -202,7 +202,7 @@ Scripts/
 ├── cpumeter.swift            用 libproc 读 CPU/内存（沙箱里 top 不可用时）
 ├── loadcheck/                CPU/内存读数受控负载对照（13 项断言，约 20 秒）
 ├── traffic-probe.sh          双通道并行对比，验证去重前提
-└── selfcheck/                214 项断言 + 真实 pty / libproc 端到端
+└── selfcheck/                239 项断言 + 真实 pty / libproc 端到端
 ```
 
 详见 [HANDOVER.md](HANDOVER.md)。

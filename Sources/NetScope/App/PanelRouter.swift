@@ -17,12 +17,14 @@ final class PanelRouter: ObservableObject {
 
     @Published var tab: Tab = .resources
     @Published var sort: ProcessMetric = .cpu
+    @Published var showSettings = false
 
     /// 流量统计的四档定义在 `Core/TrafficRange.swift`（自检要离线断言它的映射）
     @Published var trafficRange: TrafficRange = .live
 
-    /// 菜单栏槽位 → 该打开哪一页、用哪种排序
+    /// 菜单栏槽位 → 该打开哪一页、用哪种排序；同时收起设置页回到监控视图
     func route(to slot: MenuBarSlot) {
+        showSettings = false
         switch slot {
         case .cpu:
             tab = .resources

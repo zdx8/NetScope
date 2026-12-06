@@ -69,7 +69,7 @@ struct SettingsView: View {
         AxCard(padding: Ax.s3, spacing: Ax.s2) {
             AxSectionTitle(title: "外观")
             SettingSegmentRow(title: "面板主题",
-                              subtitle: "仅作用于弹出面板，菜单栏徽标跟随系统",
+                              subtitle: "仅作用于面板，徽标跟随系统",
                               options: Settings.AppearanceTheme.allCases.map { ($0, $0.label) },
                               selection: $settings.appearanceTheme)
         }
@@ -106,7 +106,7 @@ struct SettingsView: View {
             AxSectionTitle(title: "提醒与启动")
 
             SettingToggleRow(title: "高流量告警",
-                             subtitle: "连续 3 秒超阈值时推送通知（10 分钟冷却）",
+                             subtitle: "连续 3 次采样超阈值时推送通知（10 分钟冷却）",
                              isOn: $settings.alertsEnabled)
 
             if settings.alertsEnabled {

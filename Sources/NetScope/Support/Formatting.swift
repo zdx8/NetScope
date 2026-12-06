@@ -23,32 +23,58 @@ public enum ByteFormat {
     public static func compact(_ bytesPerSecond: Double) -> String {
         guard bytesPerSecond.isFinite else { return "—" }
         let value = max(0, bytesPerSecond)
-        if value < 1000 { return "\(Int(value))B" }
-        let table: [(Double, String)] = [(1e12, "T"), (1e9, "G"), (1e6, "M"), (1e3, "K")]
-        for (factor, suffix) in table where value >= factor {
-            let scaled = value / factor
-            let text = scaled >= 100 ? String(format: "%.0f", scaled)
-                       : scaled >= 10 ? String(format: "%.0f", scaled)
-                       : String(format: "%.1f", scaled)
-            return text + suffix
+        let suffixes = ["B", "K", "M", "G", "T"]
+        var scaled = value
+        var index = 0
+        while scaled >= 1000, index < suffixes.count - 1 {
+            scaled /= 1000
+            index += 1
         }
-        return "\(Int(value))B"
+        // 处理四舍五入进位边界（如 999.6 B → 1.0K、999.6 K → 1.0M、9.96 K → 10K）
+        if index == 0 {
+            let rounded = Int(scaled.rounded())
+            if rounded >= 1000 {
+                return "1.0K"
+            }
+            return "\(rounded)B"
+        }
+        if scaled >= 10 {
+            let rounded = Int(scaled.rounded())
+            if rounded >= 1000, index < suffixes.count - 1 {
+                return "1.0\(suffixes[index + 1])"
+            }
+            return "\(rounded)\(suffixes[index])"
+        }
+        let oneDecimal = (scaled * 10).rounded() / 10
+        if oneDecimal >= 10 {
+            return "10\(suffixes[index])"
+        }
+        return String(format: "%.1f%@", oneDecimal, suffixes[index])
     }
 
     private static func scale(_ raw: Double, units: [String]) -> String {
         guard raw.isFinite else { return "—" }
-        let value = max(0, raw)
-        var scaled = value
+        var scaled = max(0, raw)
         var index = 0
         while scaled >= 1000, index < units.count - 1 {
             scaled /= 1000
             index += 1
         }
         if index == 0 {
-            return "\(Int(scaled.rounded())) \(units[0])"
+            let rounded = Int(scaled.rounded())
+            if rounded >= 1000, units.count > 1 {
+                return "1.00 \(units[1])"
+            }
+            return "\(rounded) \(units[0])"
         }
         let digits = scaled >= 100 ? 0 : (scaled >= 10 ? 1 : 2)
-        return String(format: "%.\(digits)f %@", scaled, units[index])
+        let factor = pow(10.0, Double(digits))
+        let rounded = (scaled * factor).rounded() / factor
+        if rounded >= 1000, index < units.count - 1 {
+            return "1.00 \(units[index + 1])"
+        }
+        let finalDigits = rounded >= 100 ? 0 : (rounded >= 10 ? 1 : 2)
+        return String(format: "%.\(finalDigits)f %@", rounded, units[index])
     }
 }
 

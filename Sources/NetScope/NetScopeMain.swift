@@ -54,21 +54,31 @@ struct NetScopeMain {
         let bundleID = Bundle.main.bundleIdentifier ?? "com.zdx8.netscope"
         let myPID = ProcessInfo.processInfo.processIdentifier
         let siblings = verifiedSiblings(bundleID: bundleID, myPID: myPID)
-        let lockFD = acquireSingleInstanceLock()
-        if lockFD == nil || !siblings.isEmpty {
-            let token = ReopenCoordinator.readToken()
-            DistributedNotificationCenter.default().postNotificationName(
-                NSNotification.Name("com.zdx8.netscope.showPanel"),
-                object: nil,
-                userInfo: token.map { ["token": $0] },
-                deliverImmediately: true
-            )
-            // 分布式通知为异步 IPC，延迟退出确保消息发出
-            RunLoop.main.run(until: Date().addingTimeInterval(0.15))
-            siblings.first?.activate()
-            exit(0)
+        var lockResult = acquireSingleInstanceLock()
+        if case .alreadyLocked = lockResult, siblings.isEmpty {
+            // 若没有同路径存活实例却被锁住，先清扫可能意外继承锁的孤儿 nettop 再重试一次
+            let reaped = OrphanReaper.reap()
+            if !reaped.isEmpty {
+                NSLog("NetScope: 锁冲突时清扫了 \(reaped.count) 个孤儿 nettop 进程 \(reaped)，重试加锁")
+                lockResult = acquireSingleInstanceLock()
+            }
         }
-        instanceLockFD = lockFD ?? -1
+        switch lockResult {
+        case .acquired(let fd):
+            if !siblings.isEmpty {
+                close(fd)
+                notifyExistingInstanceAndExit(siblings: siblings)
+            }
+            instanceLockFD = fd
+        case .alreadyLocked:
+            notifyExistingInstanceAndExit(siblings: siblings)
+        case .openFailed(let code):
+            NSLog("NetScope: 无法打开单实例锁文件（errno=\(code)），降级为仅按运行中同路径实例判重")
+            if !siblings.isEmpty {
+                notifyExistingInstanceAndExit(siblings: siblings)
+            }
+            instanceLockFD = -1
+        }
 
         // 提前注册监听，避免启动窗口期内错过第二实例的唤起广播
         ReopenCoordinator.installEarlyObserver()
@@ -97,19 +107,44 @@ struct NetScopeMain {
         }
     }
 
-    private static func acquireSingleInstanceLock() -> Int32? {
+    private enum LockAcquisition {
+        case acquired(Int32)
+        case alreadyLocked
+        case openFailed(Int32)
+    }
+
+    @MainActor
+    private static func notifyExistingInstanceAndExit(siblings: [NSRunningApplication]) -> Never {
+        let token = ReopenCoordinator.readToken()
+        DistributedNotificationCenter.default().postNotificationName(
+            NSNotification.Name("com.zdx8.netscope.showPanel"),
+            object: nil,
+            userInfo: token.map { ["token": $0] },
+            deliverImmediately: true
+        )
+        // 分布式通知为异步 IPC，延迟退出确保消息发出
+        RunLoop.main.run(until: Date().addingTimeInterval(0.15))
+        siblings.first?.activate()
+        exit(0)
+    }
+
+    private static func acquireSingleInstanceLock() -> LockAcquisition {
         guard let base = FileManager.default.urls(for: .applicationSupportDirectory,
-                                                  in: .userDomainMask).first else { return nil }
+                                                  in: .userDomainMask).first else {
+            return .openFailed(ENOENT)
+        }
         let dir = base.appendingPathComponent("NetScope", isDirectory: true)
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         let lockPath = dir.appendingPathComponent("netscope.lock").path
-        let fd = open(lockPath, O_CREAT | O_RDWR, 0o600)
-        guard fd >= 0 else { return nil }
+        // 必须带 O_CLOEXEC：防止 nettop 等子进程继承文件锁 FD，否则主进程崩溃后锁不释放
+        let fd = open(lockPath, O_CREAT | O_RDWR | O_CLOEXEC, 0o600)
+        guard fd >= 0 else { return .openFailed(errno) }
         if flock(fd, LOCK_EX | LOCK_NB) == 0 {
-            return fd
+            return .acquired(fd)
         }
+        let err = errno
         close(fd)
-        return nil
+        return (err == EWOULDBLOCK || err == EAGAIN) ? .alreadyLocked : .openFailed(err)
     }
 }
 
@@ -338,7 +373,7 @@ enum HeadlessRunner {
             }
             for scheme in [ColorScheme.light, ColorScheme.dark] {
                 let suffix = scheme == .light ? "light" : "dark"
-                let path = base.replacingOccurrences(of: ".png", with: "-\(suffix).png")
+                let path = suffixedPNGPath(base, suffix: suffix)
                 if renderPanel(engine: engine, settings: .shared, to: path, scheme: scheme,
                                showSettings: showSettings, range: range, page: page) {
                     print("面板快照    : \(path)")
@@ -355,7 +390,7 @@ enum HeadlessRunner {
                 let name = kind == .cpu ? "cpu" : "memory"
                 for scheme in [ColorScheme.light, ColorScheme.dark] {
                     let suffix = scheme == .light ? "light" : "dark"
-                    let path = base.replacingOccurrences(of: ".png", with: "-\(name)-\(suffix).png")
+                    let path = suffixedPNGPath(base, suffix: "\(name)-\(suffix)")
                     if renderLoadPanel(engine: engine, kind: kind, to: path, scheme: scheme) {
                         print("负载快照    : \(path)")
                     } else {
@@ -402,14 +437,14 @@ enum HeadlessRunner {
         let router = PanelRouter()
         router.tab = page
         router.trafficRange = range
+        router.showSettings = showSettings
         if let granularity = range.granularity, page == .network {
-            // demo 模式下按档位现合成历史；真实模式下查库
-            engine.refreshHistory(range: granularity)
+            // demo 模式下按档位现合成历史；真实模式下同步查库确保快照立即可渲染
+            engine.refreshHistory(range: granularity, synchronous: true)
         }
-        let content = DashboardView(engine: engine, settings: settings, router: router,
-                                    showSettingsInitially: showSettings)
+        let content = DashboardView(engine: engine, settings: settings, router: router)
             .environment(\.colorScheme, scheme)
-        return rasterize(content, width: Ax.panelWidth, to: path)
+        return rasterize(content, width: Ax.panelWidth, scheme: scheme, to: path)
     }
 
     @MainActor
@@ -422,18 +457,25 @@ enum HeadlessRunner {
         router.sort = kind
         let content = DashboardView(engine: engine, settings: .shared, router: router)
             .environment(\.colorScheme, scheme)
-        return rasterize(content, width: Ax.panelWidth, to: path)
+        return rasterize(content, width: Ax.panelWidth, scheme: scheme, to: path)
     }
 
-    private static func backdrop(for scheme: ColorScheme) -> Color {
-        scheme == .dark
-            ? Color(red: 0.106, green: 0.106, blue: 0.106)
-            : Color(red: 0.945, green: 0.945, blue: 0.945)
+    private static func suffixedPNGPath(_ base: String, suffix: String) -> String {
+        if base.lowercased().hasSuffix(".png") {
+            let stem = String(base.dropLast(4))
+            return "\(stem)-\(suffix).png"
+        }
+        return "\(base)-\(suffix).png"
     }
 
     @MainActor
-    private static func rasterize<V: View>(_ content: V, width: CGFloat, to path: String) -> Bool {
+    private static func rasterize<V: View>(_ content: V,
+                                           width: CGFloat,
+                                           scheme: ColorScheme,
+                                           to path: String) -> Bool {
+        let appearance = NSAppearance(named: scheme == .dark ? .darkAqua : .aqua)
         let host = NSHostingView(rootView: content)
+        host.appearance = appearance
         let fitting = host.fittingSize
         let size = CGSize(width: width, height: max(fitting.height, 120))
         host.frame = NSRect(origin: .zero, size: size)
@@ -444,6 +486,7 @@ enum HeadlessRunner {
             backing: .buffered,
             defer: false
         )
+        window.appearance = appearance
         window.contentView = host
         window.layoutIfNeeded()
         host.layoutSubtreeIfNeeded()

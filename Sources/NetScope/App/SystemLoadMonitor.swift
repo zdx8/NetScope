@@ -17,10 +17,10 @@ struct ProcessUsageRow: Identifiable {
     let memoryPercent: Double
     /// 合并了多少个进程
     let processCount: Int
-    /// 参与聚合的 pid：行内「关闭」按钮用它们发 SIGTERM
+    /// 参与聚合的 pid：行内「关闭」按钮用它们退出应用
     let pids: [Int32]
-
-    var canClose: Bool { !pids.isEmpty }
+    /// 是否允许行内关闭（排除 NetScope 自身、无 pid 的合成行及系统关键守护进程）
+    let canClose: Bool
 }
 
 /// 周期性采集系统 CPU / 内存占用 + 进程级占用，向界面暴露当前值与历史曲线。
@@ -58,7 +58,14 @@ final class SystemLoadMonitor: ObservableObject {
     private var lastProcessTimes: [Int32: UInt64] = [:]
     private var lastProcessAt: Date?
     private var isSamplingProcesses = false
+    private var processSampleGen: UInt64 = 0
     private var processTicks = 0
+
+    /// 禁止在进程列表里一键关闭的系统核心进程名（小写匹配）
+    private static let protectedProcessNames: Set<String> = [
+        "launchd", "windowserver", "loginwindow", "finder", "dock",
+        "systemuiserver", "cfprefsd", "kernel_task", "mds", "mds_stores"
+    ]
 
     /// 幂等启动：间隔未变且定时器健在时直接返回，避免每次设置变更都重建。
     func start(interval seconds: Int) {
@@ -68,9 +75,9 @@ final class SystemLoadMonitor: ObservableObject {
         self.interval = interval
         isRunning = true
 
-        // 先建立基线，第一次 fire 之后才有百分比可算
+        // 先建立基线：内存只刷新当前读数，不提前入历史队列，确保前 60 拍 CPU/内存曲线时间轴严格对齐
         lastTicks = SystemLoadProbe.cpuTicks()
-        sampleMemory()
+        sampleMemory(appendHistory: false)
         sampleStats()
         sampleProcesses()
 
@@ -85,6 +92,9 @@ final class SystemLoadMonitor: ObservableObject {
 
     func stop() {
         isRunning = false
+        processSampleGen &+= 1
+        lastProcessTimes.removeAll(keepingCapacity: true)
+        lastProcessAt = nil
         timer?.invalidate()
         timer = nil
     }
@@ -121,10 +131,12 @@ final class SystemLoadMonitor: ObservableObject {
         if let stats = SystemStatsProbe.systemStats() { self.stats = stats }
     }
 
-    private func sampleMemory() {
+    private func sampleMemory(appendHistory: Bool = true) {
         guard let usage = SystemLoadProbe.memory() else { return }
         memory = usage
-        memoryHistory.append(usage.percent)
+        if appendHistory {
+            memoryHistory.append(usage.percent)
+        }
     }
 
     // MARK: - 进程级采样
@@ -137,12 +149,15 @@ final class SystemLoadMonitor: ObservableObject {
         let previous = lastProcessTimes
         let previousAt = lastProcessAt
         let startedAt = Date()
+        let activeGen = processSampleGen
 
         Self.processQueue.async { [weak self] in
             let samples = ProcessLoadProbe.snapshot()
             DispatchQueue.main.async { [weak self] in
                 guard let self else { return }
                 self.isSamplingProcesses = false
+                // 拦截暂停/停表/demo 注入后才返回的在途旧快照
+                guard self.isRunning, self.processSampleGen == activeGen else { return }
                 self.apply(samples: samples, previous: previous,
                            previousAt: previousAt, startedAt: startedAt)
             }
@@ -161,20 +176,24 @@ final class SystemLoadMonitor: ObservableObject {
         } ?? [:]
 
         let total = ProcessInfo.processInfo.physicalMemory
-        let merged = ProcessLoadProbe.merge(samples, percent: percent) { [directory] pid, raw in
-            directory.identity(for: pid, rawName: raw.isEmpty ? "PID \(pid)" : raw).key
-        }
+        let myPID = ProcessInfo.processInfo.processIdentifier
 
-        // 名字和图标只对聚合后的应用取一次（同 key 的多个 pid 结果相同）
+        // 单次遍历建立 pid → identity 缓存，避免对全量 500+ 进程重复调用两次 directory.identity
+        var identityByPID: [Int32: ProcessIdentity] = [:]
+        identityByPID.reserveCapacity(samples.count)
         var identityByKey: [String: (name: String, icon: NSImage?, isApp: Bool)] = [:]
         for sample in samples {
-            let identity = directory.identity(for: sample.pid,
-                                              rawName: sample.name.isEmpty ? "PID \(sample.pid)" : sample.name)
+            let fallback = sample.name.isEmpty ? "PID \(sample.pid)" : sample.name
+            let identity = directory.identity(for: sample.pid, rawName: fallback)
+            identityByPID[sample.pid] = identity
             if identityByKey[identity.key] == nil {
-                // nettop 名字被截断时 ProcessDirectory 已能反查；这里只补空名兜底
                 let name = identity.displayName.isEmpty ? sample.name : identity.displayName
                 identityByKey[identity.key] = (name, identity.icon, identity.isApplication)
             }
+        }
+
+        let merged = ProcessLoadProbe.merge(samples, percent: percent) { pid, raw in
+            identityByPID[pid]?.key ?? (raw.isEmpty ? "PID \(pid)" : raw)
         }
 
         var rows: [ProcessUsageRow] = []
@@ -183,6 +202,8 @@ final class SystemLoadMonitor: ObservableObject {
             let identity = identityByKey[item.key]
             let name = (identity?.name).flatMap { $0.isEmpty ? nil : $0 }
                 ?? (item.key as NSString).lastPathComponent
+            let isProtected = item.pids.contains(myPID)
+                || Self.protectedProcessNames.contains(name.lowercased())
             rows.append(ProcessUsageRow(
                 id: item.key,
                 name: name,
@@ -191,7 +212,8 @@ final class SystemLoadMonitor: ObservableObject {
                 memory: item.memory,
                 memoryPercent: total > 0 ? min(Double(item.memory) / Double(total) * 100, 100) : 0,
                 processCount: item.processCount,
-                pids: item.pids
+                pids: item.pids,
+                canClose: !item.pids.isEmpty && !isProtected
             ))
         }
 
@@ -221,14 +243,33 @@ final class SystemLoadMonitor: ObservableObject {
 
     // MARK: - 关闭应用
 
-    /// 行内「关闭」：对该应用聚合到的所有 pid 发 SIGTERM。
-    ///
-    /// 只做终止信号，不等待、不升级成 SIGKILL —— 目标是把吃资源的程序关掉，
-    /// 让应用自己走正常退出流程（保存文档、清理临时文件）。
-    /// 发出后立刻把该行从列表移除，下一拍采样若进程仍在会自己回来。
+    /// 行内「关闭」：优先对 GUI 应用调用 `NSRunningApplication.terminate()` 走正常退出流程
+    /// （触发未保存文档提示），后台/守护进程再回退到 `SIGTERM`；执行前核验 PID 未被复用且排除自身。
     @discardableResult
     func close(_ row: ProcessUsageRow) -> Int {
-        let delivered = ProcessLoadProbe.terminate(pids: row.pids)
+        guard row.canClose else { return 0 }
+        let myPID = ProcessInfo.processInfo.processIdentifier
+        var delivered = 0
+        var fallbackPIDs: [Int32] = []
+
+        for pid in row.pids where pid > 1 && pid != myPID {
+            // PID 复用校验：确认当前 pid 仍归属于同一个聚合键（防止快照延迟期间 PID 被复用误杀）
+            let currentIdentity = directory.identity(for: pid, rawName: "")
+            guard currentIdentity.key == row.id else { continue }
+
+            if let running = NSRunningApplication(processIdentifier: pid),
+               running.activationPolicy == .regular {
+                if running.terminate() {
+                    delivered += 1
+                    continue
+                }
+            }
+            fallbackPIDs.append(pid)
+        }
+
+        if !fallbackPIDs.isEmpty {
+            delivered += ProcessLoadProbe.terminate(pids: fallbackPIDs)
+        }
         if delivered > 0 {
             processRows.removeAll { $0.id == row.id }
         }
@@ -300,7 +341,7 @@ final class SystemLoadMonitor: ObservableObject {
             ProcessUsageRow(id: name, name: name, icon: path.isEmpty ? nil : icon(path),
                             cpu: cpu, memory: mem,
                             memoryPercent: Double(mem) / Double(total) * 100,
-                            processCount: count, pids: [])
+                            processCount: count, pids: [], canClose: false)
         }
         processReady = true
 

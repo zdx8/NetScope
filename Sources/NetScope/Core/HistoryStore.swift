@@ -107,6 +107,8 @@ final class HistoryStore {
         );
         """)
         _ = exec("CREATE INDEX IF NOT EXISTS idx_samples_bucket ON traffic_samples(granularity, bucket);")
+        // 清理旧版本（≤1.3.3）因父桶未按粒度隔离写入的错位聚合行（会造成月视图排行虚高）
+        _ = exec("DELETE FROM traffic_samples WHERE (granularity=1 AND bucket % 1800 != 0) OR (granularity=2 AND bucket % 7200 != 0);")
     }
 
     deinit {
@@ -148,6 +150,11 @@ final class HistoryStore {
         if due { flush() }
     }
 
+    private struct ParentTarget: Hashable {
+        let granularity: Granularity
+        let bucket: TimeInterval
+    }
+
     /// 把内存里的增量写入数据库并重算受影响的父桶。`force` 为 true 时忽略节流（退出前调用）。
     func flush(force: Bool = false) {
         lock.lock()
@@ -161,19 +168,26 @@ final class HistoryStore {
         lock.unlock()
 
         guard !batch.isEmpty else { return }
-        // 受影响的父桶：从批次实际所属的 5 分钟桶推算（flush 可能横跨两个 5 分钟桶，
-        // 用「当前时间」算会漏掉上一个桶的父桶）
-        let parentBuckets = Set(batch.values.flatMap { entry -> [TimeInterval] in
+        // 受影响的父桶：按各自粒度分别对齐，避免把 30 分钟桶起点误写入 2 小时层。
+        var parentTargets: Set<ParentTarget> = []
+        for entry in batch.values {
             let source = Date(timeIntervalSince1970: entry.bucket)
-            return [Self.bucketStart(for: source, granularity: .thirtyMinutes),
-                    Self.bucketStart(for: source, granularity: .twoHours)]
-        })
+            parentTargets.insert(ParentTarget(
+                granularity: .thirtyMinutes,
+                bucket: Self.bucketStart(for: source, granularity: .thirtyMinutes)
+            ))
+            parentTargets.insert(ParentTarget(
+                granularity: .twoHours,
+                bucket: Self.bucketStart(for: source, granularity: .twoHours)
+            ))
+        }
+        let targets = Array(parentTargets)
         queue.async { [weak self] in
-            self?.write(batch, parents: Array(parentBuckets))
+            self?.write(batch, parents: targets)
         }
     }
 
-    private func write(_ batch: [String: Pending], parents: [TimeInterval]) {
+    private func write(_ batch: [String: Pending], parents: [ParentTarget]) {
         guard let db, !isClosed else { return }
         let upsert = """
         INSERT INTO traffic_samples(granularity, bucket, app_key, app_name, bytes_in, bytes_out, updated_at)
@@ -185,7 +199,12 @@ final class HistoryStore {
             updated_at = excluded.updated_at;
         """
         var statement: OpaquePointer?
-        guard sqlite3_prepare_v2(db, upsert, -1, &statement, nil) == SQLITE_OK, let statement else { return }
+        guard sqlite3_prepare_v2(db, upsert, -1, &statement, nil) == SQLITE_OK, let statement else {
+            let code = sqlite3_errcode(db)
+            NSLog("NetScope: HistoryStore upsert prepare 失败（code=%d），保留 pending 等待下次落盘", code)
+            requeuePending(batch)
+            return
+        }
         defer { sqlite3_finalize(statement) }
 
         guard exec("BEGIN IMMEDIATE;") else {
@@ -213,8 +232,10 @@ final class HistoryStore {
                 return
             }
         }
-        for parent in parents {
-            guard Self.reaggregate(parentBucket: parent, in: self) else {
+        for target in parents {
+            guard Self.reaggregate(granularity: target.granularity,
+                                   parentBucket: target.bucket,
+                                   in: self) else {
                 _ = exec("ROLLBACK;")
                 requeuePending(batch)
                 return
@@ -242,81 +263,144 @@ final class HistoryStore {
         lock.unlock()
     }
 
-    /// 重算一个父桶：删掉旧的聚合行，从 5 分钟源桶重新 SUM。
-    /// `parentBucket` 必须是已经对齐到父桶宽度的起始 epoch（调用方用 bucketStart 取整后传入）。
+    /// 重算指定粒度的单个父桶：删掉旧的聚合行，从 5 分钟源桶重新 SUM。
+    /// 内部强制对齐到 `granularity` 的整数倍，杜绝跨粒度写入错位桶。
     /// 必须在事务内、持有 db 的线程上调用。
     @discardableResult
-    static func reaggregate(parentBucket: TimeInterval, in store: HistoryStore) -> Bool {
-        guard let db = store.db else { return false }
-        let aligned = parentBucket
+    static func reaggregate(granularity parent: Granularity,
+                            parentBucket: TimeInterval,
+                            in store: HistoryStore) -> Bool {
+        guard parent != .fiveMinutes, let db = store.db else { return false }
+        let width = parent.seconds
+        let aligned = (parentBucket / width).rounded(.down) * width
         let source: Granularity = .fiveMinutes
-        for parent: Granularity in [.thirtyMinutes, .twoHours] {
-            var delete: OpaquePointer?
-            let deleteSQL = "DELETE FROM traffic_samples WHERE granularity=? AND bucket=?;"
-            guard sqlite3_prepare_v2(db, deleteSQL, -1, &delete, nil) == SQLITE_OK, let delete else {
-                NSLog("NetScope: HistoryStore reaggregate DELETE prepare 失败（code=%d）", sqlite3_errcode(db))
-                return false
-            }
-            sqlite3_bind_int64(delete, 1, Int64(parent.rawValue))
-            sqlite3_bind_int64(delete, 2, Int64(aligned))
-            let deleteStep = sqlite3_step(delete)
-            sqlite3_finalize(delete)
-            guard deleteStep == SQLITE_DONE else {
-                NSLog("NetScope: HistoryStore reaggregate DELETE step 失败（code=%d）", sqlite3_errcode(db))
-                return false
-            }
 
-            var insert: OpaquePointer?
-            let insertSQL = """
-            INSERT INTO traffic_samples(granularity, bucket, app_key, app_name, bytes_in, bytes_out, updated_at)
-            SELECT ?, ?, app_key, app_name, SUM(bytes_in), SUM(bytes_out), MAX(updated_at)
-            FROM traffic_samples WHERE granularity=? AND bucket>=? AND bucket<? GROUP BY app_key;
-            """
-            guard sqlite3_prepare_v2(db, insertSQL, -1, &insert, nil) == SQLITE_OK, let insert else {
-                NSLog("NetScope: HistoryStore reaggregate INSERT prepare 失败（code=%d）", sqlite3_errcode(db))
-                return false
-            }
-            sqlite3_bind_int64(insert, 1, Int64(parent.rawValue))
-            sqlite3_bind_int64(insert, 2, Int64(aligned))
-            sqlite3_bind_int64(insert, 3, Int64(source.rawValue))
-            sqlite3_bind_int64(insert, 4, Int64(aligned))
-            sqlite3_bind_int64(insert, 5, Int64(aligned + parent.seconds))
-            let insertStep = sqlite3_step(insert)
-            sqlite3_finalize(insert)
-            guard insertStep == SQLITE_DONE else {
-                NSLog("NetScope: HistoryStore reaggregate INSERT step 失败（code=%d）", sqlite3_errcode(db))
-                return false
-            }
+        var delete: OpaquePointer?
+        let deleteSQL = "DELETE FROM traffic_samples WHERE granularity=? AND bucket=?;"
+        guard sqlite3_prepare_v2(db, deleteSQL, -1, &delete, nil) == SQLITE_OK, let delete else {
+            NSLog("NetScope: HistoryStore reaggregate DELETE prepare 失败（code=%d）", sqlite3_errcode(db))
+            return false
+        }
+        sqlite3_bind_int64(delete, 1, Int64(parent.rawValue))
+        sqlite3_bind_int64(delete, 2, Int64(aligned))
+        let deleteStep = sqlite3_step(delete)
+        sqlite3_finalize(delete)
+        guard deleteStep == SQLITE_DONE else {
+            NSLog("NetScope: HistoryStore reaggregate DELETE step 失败（code=%d）", sqlite3_errcode(db))
+            return false
+        }
+
+        var insert: OpaquePointer?
+        let insertSQL = """
+        INSERT INTO traffic_samples(granularity, bucket, app_key, app_name, bytes_in, bytes_out, updated_at)
+        SELECT ?, ?, app_key, app_name, SUM(bytes_in), SUM(bytes_out), MAX(updated_at)
+        FROM traffic_samples WHERE granularity=? AND bucket>=? AND bucket<? GROUP BY app_key;
+        """
+        guard sqlite3_prepare_v2(db, insertSQL, -1, &insert, nil) == SQLITE_OK, let insert else {
+            NSLog("NetScope: HistoryStore reaggregate INSERT prepare 失败（code=%d）", sqlite3_errcode(db))
+            return false
+        }
+        sqlite3_bind_int64(insert, 1, Int64(parent.rawValue))
+        sqlite3_bind_int64(insert, 2, Int64(aligned))
+        sqlite3_bind_int64(insert, 3, Int64(source.rawValue))
+        sqlite3_bind_int64(insert, 4, Int64(aligned))
+        sqlite3_bind_int64(insert, 5, Int64(aligned + width))
+        let insertStep = sqlite3_step(insert)
+        sqlite3_finalize(insert)
+        guard insertStep == SQLITE_DONE else {
+            NSLog("NetScope: HistoryStore reaggregate INSERT step 失败（code=%d）", sqlite3_errcode(db))
+            return false
         }
         return true
     }
 
     // MARK: - 查询
 
+    /// 异步落盘并查询曲线 + Top 应用（不阻塞主线程）。
+    /// 在串行 `queue` 上顺序执行 flush 写入、series 查询与 topApps 查询，再将结果与快照时刻回调给调用方。
+    func loadSnapshotAsync(_ granularity: Granularity,
+                           points: Int,
+                           limit: Int = 8,
+                           completion: @escaping (_ series: [SamplePoint], _ topApps: [AppEntry], _ snapshotAt: TimeInterval) -> Void) {
+        let pendingBatch = drainPending(force: true)
+        queue.async { [weak self] in
+            guard let self, !self.isClosed else { return }
+            if let (batch, targets) = pendingBatch {
+                self.write(batch, parents: targets)
+            }
+            let now = Date()
+            let series = self.seriesLocked(granularity, points: points, now: now)
+            let topApps: [AppEntry]
+            if let start = series.first?.time {
+                topApps = self.topAppsLocked(granularity, since: start, limit: limit)
+            } else {
+                topApps = []
+            }
+            let snapshotAt = now.timeIntervalSince1970
+            DispatchQueue.main.async {
+                completion(series, topApps, snapshotAt)
+            }
+        }
+    }
+
+    private func drainPending(force: Bool) -> ([String: Pending], [ParentTarget])? {
+        lock.lock()
+        if !force, Date().timeIntervalSince(lastFlush) < flushInterval {
+            lock.unlock()
+            return nil
+        }
+        let batch = pending
+        pending.removeAll(keepingCapacity: true)
+        lastFlush = Date()
+        lock.unlock()
+        guard !batch.isEmpty else { return nil }
+        var parentTargets: Set<ParentTarget> = []
+        for entry in batch.values {
+            let source = Date(timeIntervalSince1970: entry.bucket)
+            parentTargets.insert(ParentTarget(
+                granularity: .thirtyMinutes,
+                bucket: Self.bucketStart(for: source, granularity: .thirtyMinutes)
+            ))
+            parentTargets.insert(ParentTarget(
+                granularity: .twoHours,
+                bucket: Self.bucketStart(for: source, granularity: .twoHours)
+            ))
+        }
+        return (batch, Array(parentTargets))
+    }
+
     /// 最近 `points` 个桶的合计（所有应用），缺桶补 0，按时间升序。
     /// `now` 只在测试里传入，生产用当前时间。
     func series(_ granularity: Granularity, points: Int, now: Date = Date()) -> [SamplePoint] {
+        var result: [SamplePoint] = []
+        queue.sync {
+            result = seriesLocked(granularity, points: points, now: now)
+        }
+        return result
+    }
+
+    private func seriesLocked(_ granularity: Granularity, points: Int, now: Date) -> [SamplePoint] {
         let latest = Self.bucketStart(for: now, granularity: granularity)
         let oldest = latest - granularity.seconds * TimeInterval(points - 1)
         var byBucket: [TimeInterval: SamplePoint] = [:]
-        queue.sync {
-            guard let db, !isClosed else { return }
+        if let db, !isClosed {
             let sql = """
             SELECT bucket, COALESCE(SUM(bytes_in),0), COALESCE(SUM(bytes_out),0)
             FROM traffic_samples WHERE granularity=? AND bucket>=? AND bucket<=?
             GROUP BY bucket;
             """
             var statement: OpaquePointer?
-            guard sqlite3_prepare_v2(db, sql, -1, &statement, nil) == SQLITE_OK, let statement else { return }
-            defer { sqlite3_finalize(statement) }
-            sqlite3_bind_int64(statement, 1, Int64(granularity.rawValue))
-            sqlite3_bind_int64(statement, 2, Int64(oldest))
-            sqlite3_bind_int64(statement, 3, Int64(latest))
-            while sqlite3_step(statement) == SQLITE_ROW {
-                let bucket = TimeInterval(sqlite3_column_int64(statement, 0))
-                let bytesIn = UInt64(max(0, sqlite3_column_int64(statement, 1)))
-                let bytesOut = UInt64(max(0, sqlite3_column_int64(statement, 2)))
-                byBucket[bucket] = SamplePoint(time: bucket, bytesIn: bytesIn, bytesOut: bytesOut)
+            if sqlite3_prepare_v2(db, sql, -1, &statement, nil) == SQLITE_OK, let statement {
+                defer { sqlite3_finalize(statement) }
+                sqlite3_bind_int64(statement, 1, Int64(granularity.rawValue))
+                sqlite3_bind_int64(statement, 2, Int64(oldest))
+                sqlite3_bind_int64(statement, 3, Int64(latest))
+                while sqlite3_step(statement) == SQLITE_ROW {
+                    let bucket = TimeInterval(sqlite3_column_int64(statement, 0))
+                    let bytesIn = UInt64(max(0, sqlite3_column_int64(statement, 1)))
+                    let bytesOut = UInt64(max(0, sqlite3_column_int64(statement, 2)))
+                    byBucket[bucket] = SamplePoint(time: bucket, bytesIn: bytesIn, bytesOut: bytesOut)
+                }
             }
         }
         return (0..<points).reversed().compactMap { offset in
@@ -331,27 +415,33 @@ final class HistoryStore {
                  limit: Int = 8, now: Date = Date()) -> [AppEntry] {
         var result: [AppEntry] = []
         queue.sync {
-            guard let db, !isClosed else { return }
-            let sql = """
-            SELECT app_key, app_name, COALESCE(SUM(bytes_in),0), COALESCE(SUM(bytes_out),0)
-            FROM traffic_samples WHERE granularity=? AND bucket>=?
-            GROUP BY app_key ORDER BY SUM(bytes_in) + SUM(bytes_out) DESC LIMIT ?;
-            """
-            // ORDER BY 必须用 SUM(...) 聚合表达式：裸列名 bytes_in/bytes_out 在
-            // GROUP BY 查询里会解析成组内任意一行的原始值，排序结果是错的。
-            var statement: OpaquePointer?
-            guard sqlite3_prepare_v2(db, sql, -1, &statement, nil) == SQLITE_OK, let statement else { return }
-            defer { sqlite3_finalize(statement) }
-            sqlite3_bind_int64(statement, 1, Int64(granularity.rawValue))
-            sqlite3_bind_int64(statement, 2, Int64(since))
-            sqlite3_bind_int(statement, 3, Int32(limit))
-            while sqlite3_step(statement) == SQLITE_ROW {
-                let key = String(cString: sqlite3_column_text(statement, 0))
-                let name = String(cString: sqlite3_column_text(statement, 1))
-                let bytesIn = UInt64(max(0, sqlite3_column_int64(statement, 2)))
-                let bytesOut = UInt64(max(0, sqlite3_column_int64(statement, 3)))
-                result.append(AppEntry(key: key, name: name, bytesIn: bytesIn, bytesOut: bytesOut))
-            }
+            result = topAppsLocked(granularity, since: since, limit: limit)
+        }
+        return result
+    }
+
+    private func topAppsLocked(_ granularity: Granularity, since: TimeInterval, limit: Int) -> [AppEntry] {
+        var result: [AppEntry] = []
+        guard let db, !isClosed else { return result }
+        let sql = """
+        SELECT app_key, app_name, COALESCE(SUM(bytes_in),0), COALESCE(SUM(bytes_out),0)
+        FROM traffic_samples WHERE granularity=? AND bucket>=?
+        GROUP BY app_key ORDER BY SUM(bytes_in) + SUM(bytes_out) DESC LIMIT ?;
+        """
+        // ORDER BY 必须用 SUM(...) 聚合表达式：裸列名 bytes_in/bytes_out 在
+        // GROUP BY 查询里会解析成组内任意一行的原始值，排序结果是错的。
+        var statement: OpaquePointer?
+        guard sqlite3_prepare_v2(db, sql, -1, &statement, nil) == SQLITE_OK, let statement else { return result }
+        defer { sqlite3_finalize(statement) }
+        sqlite3_bind_int64(statement, 1, Int64(granularity.rawValue))
+        sqlite3_bind_int64(statement, 2, Int64(since))
+        sqlite3_bind_int(statement, 3, Int32(limit))
+        while sqlite3_step(statement) == SQLITE_ROW {
+            let key = String(cString: sqlite3_column_text(statement, 0))
+            let name = String(cString: sqlite3_column_text(statement, 1))
+            let bytesIn = UInt64(max(0, sqlite3_column_int64(statement, 2)))
+            let bytesOut = UInt64(max(0, sqlite3_column_int64(statement, 3)))
+            result.append(AppEntry(key: key, name: name, bytesIn: bytesIn, bytesOut: bytesOut))
         }
         return result
     }
@@ -374,9 +464,12 @@ final class HistoryStore {
     }
 
     func close() {
-        flush(force: true)
+        let pendingBatch = drainPending(force: true)
         queue.sync {
             guard let db, !isClosed else { return }
+            if let (batch, targets) = pendingBatch {
+                write(batch, parents: targets)
+            }
             isClosed = true
             sqlite3_close(db)
             self.db = nil

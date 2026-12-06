@@ -85,11 +85,7 @@ public enum NettopCSV {
         }
 
         let outText = fields[fields.count - 1].trimmingCharacters(in: .whitespaces)
-            .replacingOccurrences(of: ",", with: "")
         let inText = fields[fields.count - 2].trimmingCharacters(in: .whitespaces)
-            .replacingOccurrences(of: ",", with: "")
-        // 千分位防御：个别 nettop 输出形态可能给数字加逗号分组（`1,234,567`）。
-        // 不剥的话反向取字段会拿到 "567"/"234" 解析成功但数值错误——静默错值比丢弃更糟。
         let label = fields[0..<(fields.count - 2)].joined(separator: ",")
         guard !label.isEmpty, let dot = label.lastIndex(of: ".") else {
             recordParseFailure()
@@ -122,9 +118,12 @@ public enum NettopCSV {
             lines.append(String(decoding: lineData, as: UTF8.self))
             buffer = buffer[buffer.index(after: newline)...]
         }
-        // 防御：若对端长时间不发换行（异常输出），避免无限增长
-        if buffer.count > 1 << 20 {
-            buffer.removeAll(keepingCapacity: true)
+        // Data 是自切片类型，removeAll(keepingCapacity: true) 在切片上也不会重置 startIndex；
+        // 必须直接重建 Data() 或压实为 Data(buffer)，彻底释放旧堆缓冲、杜绝常驻内存泄漏。
+        if buffer.isEmpty || buffer.count > 1 << 20 {
+            buffer = Data()
+        } else if buffer.startIndex > 0 {
+            buffer = Data(buffer)
         }
         return lines
     }
